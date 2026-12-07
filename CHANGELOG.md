@@ -14,6 +14,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Added periodic resource logs and Telegram alerts for sustained host CPU or
   memory pressure. The bot sends alerts privately to the configured administrator.
 
+### Changed
+
+- Standardized the Docker Compose filename to `compose.yaml`.
+
 ## [2.0.4] - 2026-12-07
 
 ### Fixed

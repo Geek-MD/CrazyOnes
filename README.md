@@ -26,7 +26,7 @@ The system continuously monitors Apple's security updates page across all availa
   3. Bot service delivers queued notifications to active subscribers in affected locales
   4. Tracks sent updates per user to avoid duplicates
 - 🔐 **Token validation** ensures Telegram bot token is properly configured
-- 🐳 **Docker-ready deployment** with `Dockerfile` and `docker-compose.yml`
+- 🐳 **Docker-ready deployment** with `Dockerfile` and `compose.yaml`
 - 💾 **Persistent data** stored transactionally in SQLite
 - ⚙️ **Easy setup** with configuration wizard and systemd service support
 - 🥧 **Raspberry Pi compatible** - perfect for running on Raspberry Pi devices
