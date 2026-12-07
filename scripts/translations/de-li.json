@@ -46,7 +46,7 @@
   "version_changes": "- Automatische Benachrichtigungen zu Versionsankündigungen deaktiviert\n- /version verbose zeigt die neuesten Versionshinweise und einen Link zum vollständigen Änderungsprotokoll an",
   "version_verbose_link": "Vollständiges Änderungsprotokoll auf GitHub ansehen",
   "help_commands_admin": "Administratorbefehle\n",
-  "help_rebuild": "/rebuild - JSON-Dateien für Sicherheitsupdates neu erstellen (nur Administrator)\n",
+  "help_rebuild": "/rebuild - Vollständige Prüfung auf Sicherheitsupdates erzwingen (nur Administrator)\n",
   "rebuild_started": "Daten zu Sicherheitsupdates werden neu erstellt, bitte warten...",
   "rebuild_success": "Die Daten zu Sicherheitsupdates wurden erfolgreich neu erstellt.",
   "rebuild_error": "Beim Neuerstellen der Daten zu Sicherheitsupdates ist ein Fehler aufgetreten."

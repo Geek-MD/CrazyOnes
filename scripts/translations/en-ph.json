@@ -46,7 +46,7 @@
   "version_changes": "- Automatic version-announcement notifications disabled\n- /version verbose shows the latest release notes and a link to the full changelog",
   "version_verbose_link": "View full changelog on GitHub",
   "help_commands_admin": "Admin Commands\n",
-  "help_rebuild": "/rebuild - Regenerate security updates JSON files (admin only)\n",
+  "help_rebuild": "/rebuild - Force a full refresh of security updates (admin only)\n",
   "rebuild_started": "Rebuilding security updates data, please wait...",
   "rebuild_success": "Security updates data has been successfully rebuilt.",
   "rebuild_error": "An error occurred while rebuilding security updates data."
