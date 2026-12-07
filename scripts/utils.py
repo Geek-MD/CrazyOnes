@@ -106,7 +106,7 @@ def fetch_apple_page(
     """Download a page with bounded retries and keep final HTTP diagnostics."""
     started = time.monotonic()
     for attempt in (1, 2, 3):
-        delay = 2**attempt
+        delay: float = 2**attempt
         try:
             if count_attempt is not None:
                 count_attempt()
