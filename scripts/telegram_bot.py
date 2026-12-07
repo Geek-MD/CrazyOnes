@@ -14,6 +14,7 @@ import logging
 import re
 import sqlite3
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -36,9 +37,10 @@ from telegram.ext import (
 from telegramify_markdown import markdownify
 
 try:
-    from . import database
+    from . import database, resource_monitor
 except ImportError:
     import database  # type: ignore[import-not-found,no-redef]
+    import resource_monitor  # type: ignore[import-not-found,no-redef]
 
 try:
     # Try relative import (when used as a module)
@@ -1219,6 +1221,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "\n\n"
             + get_translation(lang_code, "help_commands_admin")
             + get_translation(lang_code, "help_rebuild")
+            + get_translation(lang_code, "help_stat")
             + get_translation(lang_code, "help_subscribers")
             + get_translation(lang_code, "help_hash")
             + get_translation(lang_code, "help_force")
@@ -1990,7 +1993,8 @@ async def rebuild_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     )
 
     try:
-        await asyncio.to_thread(_run_rebuild)
+        with resource_monitor.BOT.phase("scraping"):
+            await asyncio.to_thread(_run_rebuild)
         await update.message.reply_text(
             get_translation(lang_code, "rebuild_success"), parse_mode="Markdown"
         )
@@ -2000,6 +2004,100 @@ async def rebuild_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text(
             get_translation(lang_code, "rebuild_error"), parse_mode="Markdown"
         )
+
+
+def _resource_value(value: float | None, unit: str) -> str:
+    return f"{value:.1f}{unit}" if value is not None else "—"
+
+
+def format_resource_alert(
+    lang: str, readings: dict[str, Any], pending: list[str]
+) -> str:
+    lines = [get_translation(lang, "stat_alert_title")]
+    for kind in pending:
+        lines.append(
+            get_translation(
+                lang,
+                f"stat_alert_{kind}",
+                host_cpu=_resource_value(readings.get("host_cpu"), "%"),
+                app_cpu=_resource_value(readings.get("app_cpu"), "%"),
+                memory=_resource_value(readings.get("memory_available"), "%"),
+            )
+        )
+    return "\n".join(lines)
+
+
+def format_resource_status(
+    lang: str, state: dict[str, dict[str, Any]], now: float
+) -> str:
+    lines = [get_translation(lang, "stat_title")]
+    readings = resource_monitor.pressure_readings(state, now)
+    if readings:
+        lines.append(
+            get_translation(
+                lang,
+                "stat_host",
+                host_cpu=_resource_value(readings.get("host_cpu"), "%"),
+                app_cpu=_resource_value(readings.get("app_cpu"), "%"),
+                memory=_resource_value(readings.get("memory_available"), "%"),
+            )
+        )
+    for service in ("monitor", "bot"):
+        snapshot = state.get(service)
+        lines.append("\n" + get_translation(lang, f"stat_{service}"))
+        if not snapshot:
+            lines.append(get_translation(lang, "stat_no_sample"))
+            continue
+        is_fresh = resource_monitor.fresh_snapshot(snapshot, now)
+        stamp = datetime.fromtimestamp(snapshot["sampled_at"], timezone.utc)
+        lines.append(
+            get_translation(
+                lang, "stat_sample", timestamp=stamp.strftime("%Y-%m-%d %H:%M:%S UTC")
+            )
+        )
+        if not is_fresh:
+            lines.append(get_translation(lang, "stat_stale"))
+        lines.append(
+            get_translation(
+                lang,
+                "stat_memory",
+                rss=_resource_value(snapshot.get("rss_mib"), " MiB"),
+                peak=_resource_value(snapshot.get("peak_mib"), " MiB"),
+            )
+        )
+        for phase, summary in snapshot["phases"].items():
+            active = is_fresh and phase == snapshot["phase"]
+            name = " + ".join(
+                get_translation(lang, f"stat_phase_{part}") for part in phase.split("+")
+            )
+            if active:
+                name = get_translation(lang, "stat_phase_active", phase=name)
+            lines.append(
+                get_translation(
+                    lang,
+                    "stat_phase_summary",
+                    phase=name,
+                    cpu=_resource_value(summary.get("cpu_pct"), "%"),
+                    peak=_resource_value(summary.get("peak_mib"), " MiB"),
+                    duration=_resource_value(summary.get("seconds"), " s"),
+                )
+            )
+    return "\n".join(lines)
+
+
+async def stat_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat, user, message = update.effective_chat, update.effective_user, update.message
+    if not chat or not user or not message:
+        return
+    if not is_admin(user.id):
+        await handle_unknown_command(update, context)
+        return
+    lang = await asyncio.to_thread(get_user_language, str(user.id))
+    if chat.type != Chat.PRIVATE:
+        await message.reply_text(get_translation(lang, "stat_private"))
+        return
+    state = await asyncio.to_thread(database.load_resource_state)
+    await message.reply_text(format_resource_status(lang, state, time.time()))
 
 
 async def subscribers_command(
@@ -2397,6 +2495,7 @@ def create_application(token: str) -> Application:  # type: ignore[type-arg]
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("version", version_command))
     application.add_handler(CommandHandler("rebuild", rebuild_command))
+    application.add_handler(CommandHandler("stat", stat_command))
     application.add_handler(CommandHandler("subscribers", subscribers_command))
     application.add_handler(CommandHandler("hash", hash_command))
     application.add_handler(CommandHandler("force", force_command))

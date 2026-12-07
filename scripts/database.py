@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 DATABASE_FILE = Path(os.environ.get("CRAZYONES_DATABASE", "data/crazyones.db"))
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _RUNTIME_JSON = (
     "language_urls.json",
@@ -127,7 +127,11 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             context_json TEXT NOT NULL,
             notified_at TEXT
         );
-        PRAGMA user_version = 2;
+        CREATE TABLE IF NOT EXISTS resource_state (
+            key TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL
+        );
+        PRAGMA user_version = 3;
         """
     )
 
@@ -579,6 +583,23 @@ def get_app_state() -> dict[str, str]:
             row["key"]: row["value"]
             for row in db.execute("SELECT key, value FROM app_state")
         }
+
+
+def load_resource_state() -> dict[str, dict[str, Any]]:
+    with connection() as db:
+        return {
+            row["key"]: json.loads(row["payload_json"])
+            for row in db.execute("SELECT key, payload_json FROM resource_state")
+        }
+
+
+def save_resource_state(key: str, payload: dict[str, Any]) -> None:
+    with connection() as db:
+        db.execute(
+            "INSERT INTO resource_state(key, payload_json) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET payload_json=excluded.payload_json",
+            (key, json.dumps(payload)),
+        )
 
 
 def set_app_state(key: str, value: str, db: sqlite3.Connection | None = None) -> None:

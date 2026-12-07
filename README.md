@@ -230,6 +230,7 @@ When a user selects their Apple Updates language preference, the bot automatical
 
 **Administrator Commands** (visible only to the configured admin):
 - `/rebuild` - Force a full refresh of Apple security updates for all available locales
+- `/stat` - Show monitor and bot CPU and memory in a private chat with the administrator
 - `/subscribers` - Show total active subscriber count broken down by individual users, channels, and groups
 - `/hash` - Show the 10 latest updates with each update's SHA-256 hash
 - `/hash subscribers` - List active subscribers and the hash of the latest update delivered to each one
@@ -286,6 +287,30 @@ The one-time execution will:
 7. Exit after completing the cycle
 
 **Note**: For production use, especially on Raspberry Pi or servers, it's recommended to use daemon mode or the systemd service instead of running individual scripts.
+
+### Resource usage and alerts
+
+The monitor and bot record resource samples in the service logs every 60 seconds
+and at phase transitions. Both services share the latest snapshots in SQLite.
+Use `/stat` in the administrator's private Telegram chat to see current or last
+known resident memory (RSS), the sampled peak for each recent phase, and the
+process RSS peak since startup. A phase CPU value of 100% equals one fully busy
+logical core. Host CPU and the CrazyOnes share use the capacity of all visible
+logical cores.
+
+On Linux the bot sends a private alert after three consecutive regular samples
+meet either condition. Set `ADMIN_USER_ID` in Docker or `admin_user_id` in
+`config.json` to your Telegram user ID, and start a private chat with the bot so
+it can reach you.
+
+- Total host CPU is at least 85% and CrazyOnes accounts for at least 25% of total
+  host CPU capacity.
+- Available host RAM is 15% or less. Other containers can contribute to this alert.
+
+The bot sends one alert per pressure episode, with at least 30 minutes between
+alerts of the same kind. Host CPU, available RAM, and current RSS rely on Linux
+`/proc` readings. Unsupported or unavailable metrics appear as `—`. These figures
+describe the host as visible to the containers, without requiring a Docker socket.
 
 ### SQLite storage and automatic migration
 
