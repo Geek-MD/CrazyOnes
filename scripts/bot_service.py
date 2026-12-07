@@ -13,6 +13,7 @@ import logging
 import signal
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,9 +21,10 @@ from typing import Any
 from telegram.ext import Application
 
 try:
-    from . import database
+    from . import database, resource_monitor
 except ImportError:
     import database  # type: ignore[import-not-found,no-redef]
+    import resource_monitor  # type: ignore[import-not-found,no-redef]
 
 # Type alias for Application with all-Any type args (6 required by python-telegram-bot)
 AnyApplication = Application[Any, Any, Any, Any, Any, Any]
@@ -34,8 +36,10 @@ try:
         build_update_hash,
         build_update_signature,
         create_application,
+        format_resource_alert,
         format_update_line_markdown,
         get_translation,
+        get_user_language,
         legacy_markdown_to_commonmark,
         load_admin_user_id,
         load_bot_version,
@@ -57,8 +61,10 @@ except ImportError:
         build_update_hash,
         build_update_signature,
         create_application,
+        format_resource_alert,
         format_update_line_markdown,
         get_translation,
+        get_user_language,
         legacy_markdown_to_commonmark,
         load_admin_user_id,
         load_bot_version,
@@ -277,11 +283,12 @@ async def send_new_updates_to_subscribers(
 ) -> bool:
     """Serialize notification runs so confirmed delivery state cannot be overwritten."""
     async with _delivery_lock:
-        report = await _send_new_updates_to_subscribers(
-            application,
-            updated_languages,
-            use_confirmed_delivery_marker=use_confirmed_delivery_marker,
-        )
+        with resource_monitor.BOT.phase("sending"):
+            report = await _send_new_updates_to_subscribers(
+                application,
+                updated_languages,
+                use_confirmed_delivery_marker=use_confirmed_delivery_marker,
+            )
         return report.completed
 
 
@@ -290,12 +297,13 @@ async def force_pending_updates_to_subscribers(
 ) -> DeliveryReport:
     """Force pending deliveries and recover subscribers with orphaned markers."""
     async with _delivery_lock:
-        return await _send_new_updates_to_subscribers(
-            application,
-            updated_languages,
-            use_confirmed_delivery_marker=True,
-            recover_orphaned_markers=True,
-        )
+        with resource_monitor.BOT.phase("sending"):
+            return await _send_new_updates_to_subscribers(
+                application,
+                updated_languages,
+                use_confirmed_delivery_marker=True,
+                recover_orphaned_markers=True,
+            )
 
 
 async def _send_new_updates_to_subscribers(
@@ -631,6 +639,37 @@ async def check_and_notify_new_version(application: AnyApplication) -> None:
     save_bot_version(version_data)
 
 
+async def check_resource_alerts(application: AnyApplication) -> None:
+    admin_id = str(load_admin_user_id()).strip()
+    if not admin_id.isdecimal() or int(admin_id) <= 0:
+        return
+    snapshots = await asyncio.to_thread(database.load_resource_state)
+    readings = resource_monitor.pressure_readings(snapshots, time.time())
+    if readings is None:
+        return
+    previous = snapshots.get("alerts", {})
+    alert_state, pending = resource_monitor.evaluate_pressure(readings, previous)
+    if alert_state != previous:
+        await asyncio.to_thread(database.save_resource_state, "alerts", alert_state)
+    if pending:
+        lang = await asyncio.to_thread(get_user_language, admin_id)
+        message = format_resource_alert(lang, readings, pending)
+        await application.bot.send_message(chat_id=int(admin_id), text=message)
+        for kind in pending:
+            alert_state[kind]["sent"] = True
+            alert_state[kind]["last_sent"] = readings["sampled_at"]
+        await asyncio.to_thread(database.save_resource_state, "alerts", alert_state)
+
+
+async def watch_resource_alerts(application: AnyApplication) -> None:
+    while True:
+        try:
+            await check_resource_alerts(application)
+        except Exception:
+            logger.exception("Resource alert check failed and will retry")
+        await asyncio.sleep(30)
+
+
 async def run_bot_service(token: str) -> None:
     """
     Run the bot service main loop.
@@ -655,8 +694,21 @@ async def run_bot_service(token: str) -> None:
     )
     logger.info("Bot is running and polling for updates")
 
-    # Automatic version notifications are disabled; use /version verbose instead
+    alerts = asyncio.create_task(watch_resource_alerts(application))
+    try:
+        await poll_notifications(application)
+    finally:
+        alerts.cancel()
+        with suppress(asyncio.CancelledError):
+            await alerts
+        logger.info("Stopping bot...")
+        await application.updater.stop()
+        await application.stop()
+        await application.shutdown()
+        logger.info("Bot stopped successfully")
 
+
+async def poll_notifications(application: AnyApplication) -> None:
     # Main loop: check for new updates periodically
     check_interval = 30  # Check every 30 seconds
 
@@ -673,13 +725,6 @@ async def run_bot_service(token: str) -> None:
             await asyncio.wait_for(_shutdown_event.wait(), timeout=check_interval)
         except asyncio.TimeoutError:
             pass
-
-    # Cleanup
-    logger.info("Stopping bot...")
-    await application.updater.stop()
-    await application.stop()
-    await application.shutdown()
-    logger.info("Bot stopped successfully")
 
 
 def load_config(config_file: str = "config.json") -> dict[str, str]:
@@ -741,7 +786,8 @@ def main() -> None:
 
     # Run the service
     try:
-        asyncio.run(run_bot_service(token))
+        with resource_monitor.BOT.running():
+            asyncio.run(run_bot_service(token))
     except KeyboardInterrupt:
         logger.info("Bot service interrupted by user")
     except Exception as e:

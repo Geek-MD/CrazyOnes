@@ -36,6 +36,7 @@ from scripts.monitor_apple_updates import (
     report_scraping_failure,
     scan_languages,
 )
+from scripts.resource_monitor import MONITOR
 
 # Import the main functions from our scripts
 from scripts.scrape_apple_updates import (
@@ -1013,6 +1014,7 @@ def scrape_apple_updates(url: str) -> None:
         raise
 
 
+@MONITOR.phase("scraping")
 def run_monitoring_cycle(apple_updates_url: str) -> None:
     """Refresh the catalog and scan all known languages."""
     log_and_print("Starting Apple security updates monitoring cycle")
@@ -1204,7 +1206,14 @@ def main() -> None:
 
     log_and_print("")
 
-    # Main execution loop
+    with MONITOR.running():
+        run_monitoring_service(apple_updates_url, interval, daemon_mode, once_mode)
+
+
+def run_monitoring_service(
+    apple_updates_url: str, interval: int, daemon_mode: bool, once_mode: bool
+) -> None:
+    """Run the scheduled monitor or perform one cycle."""
     if daemon_mode:
         log_and_print("Starting daemon mode...")
         log_and_print("Press Ctrl+C to stop gracefully")

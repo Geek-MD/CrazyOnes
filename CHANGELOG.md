@@ -5,6 +5,19 @@ All notable changes to CrazyOnes are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-07
+
+### Added
+
+- Added the administrator-only `/stat` command for process CPU, current RSS,
+  sampled peaks by phase, and peak RSS since startup.
+- Added periodic resource logs and Telegram alerts for sustained host CPU or
+  memory pressure. The bot sends alerts privately to the configured administrator.
+
+### Changed
+
+- Standardized the Docker Compose filename to `compose.yaml`.
+
 ## [2.0.4] - 2026-12-07
 
 ### Fixed
