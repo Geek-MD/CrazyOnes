@@ -5,6 +5,14 @@ All notable changes to CrazyOnes are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.4] - 2026-12-07
+
+### Fixed
+
+- Corrected the localized help and documentation for `/rebuild`. The command
+  forces a full refresh of the Apple security updates catalog stored in SQLite.
+  It does not create JSON update files or queue subscriber notifications.
+
 ## [2.0.3] - 2026-12-07
 
 ### Fixed

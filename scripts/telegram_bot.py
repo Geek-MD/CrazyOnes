@@ -1954,7 +1954,7 @@ def _run_rebuild() -> None:
     # Step 1: Refresh language URLs from the Apple Updates page
     scrape_main()
 
-    # Step 2: Force-regenerate all update JSON files
+    # Step 2: Force a fresh download and parse for every locale.
     language_urls = monitor_load_language_urls()
     failed = scan_languages(language_urls, force=True, notify=False)
     if failed:
@@ -1963,11 +1963,11 @@ def _run_rebuild() -> None:
 
 async def rebuild_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
-    Handle /rebuild command. Regenerate all security update JSON files.
+    Handle /rebuild command. Force a full refresh of security updates.
 
     This command is exclusive to the configured administrator. It forces a
-    full re-scrape of the Apple Updates page and regenerates every
-    ``data/updates/<lang>.json`` file.  Non-admin users receive the standard
+    full re-scrape of the Apple Updates pages and refreshes the SQLite catalog.
+    Non-admin users receive the standard
     unknown-command response so that the command's existence is not revealed.
 
     Args:

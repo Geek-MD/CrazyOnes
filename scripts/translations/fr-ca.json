@@ -46,7 +46,7 @@
   "version_changes": "- Notifications automatiques d’annonce de version désactivées\n- /version verbose affiche les dernières notes de version et un lien vers le journal complet des modifications",
   "version_verbose_link": "Voir le journal complet des modifications sur GitHub",
   "help_commands_admin": "Commandes administrateur\n",
-  "help_rebuild": "/rebuild - Régénérer les fichiers JSON des mises à jour de sécurité (administrateur uniquement)\n",
+  "help_rebuild": "/rebuild - Forcer une vérification complète des mises à jour de sécurité (administrateur uniquement)\n",
   "rebuild_started": "Régénération des données des mises à jour de sécurité, veuillez patienter...",
   "rebuild_success": "Les données des mises à jour de sécurité ont été régénérées avec succès.",
   "rebuild_error": "Une erreur est survenue lors de la régénération des données des mises à jour de sécurité."
