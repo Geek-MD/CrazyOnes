@@ -18,11 +18,12 @@ The system continuously monitors Apple's security updates page across all availa
 - 🔄 **Dual-service architecture** - Monitoring and bot run as independent systemd services
 - 🔔 **Smart notifications** - Users receive only new updates they haven't seen before
 - 🌍 **Multi-language support** - monitors all language versions of Apple Updates
-- 🔍 **Smart change detection** - only processes new or changed information
+- 🔍 **Smart change detection** - uses HTTP validators when available and hashes
+  the extracted table to detect changes
 - 📊 **Integrated workflow**:
   1. Monitoring service scrapes Apple Updates and detects changes
-  2. Creates trigger files when new updates are found
-  3. Bot service detects trigger and sends notifications to subscribers
+  2. Saves changes and queues notification jobs in SQLite
+  3. Bot service delivers queued notifications to active subscribers in affected locales
   4. Tracks sent updates per user to avoid duplicates
 - 🔐 **Token validation** ensures Telegram bot token is properly configured
 - 🐳 **Docker-ready deployment** with `Dockerfile` and `docker-compose.yml`
@@ -30,14 +31,14 @@ The system continuously monitors Apple's security updates page across all availa
 - ⚙️ **Easy setup** with configuration wizard and systemd service support
 - 🥧 **Raspberry Pi compatible** - perfect for running on Raspberry Pi devices
 
-## Architecture (v1.0.0)
-
-CrazyOnes v1.0.0 introduces a new dual-service architecture:
+## Architecture
 
 - **crazyones.service** - Monitoring service that scrapes Apple Updates every 6 hours
 - **crazyones-bot.service** - Telegram bot service that runs continuously
 
-Both services run independently and communicate through trigger files. When the monitoring service detects new updates, it creates a trigger file that the bot service picks up and processes.
+Both services run independently and share `data/crazyones.db`. The monitor
+commits newly scraped updates and notification jobs in the same transaction.
+The bot polls SQLite for pending work and records each successful delivery.
 
 ## Usage
 
@@ -155,7 +156,7 @@ python crazyones.py --token YOUR_BOT_TOKEN --url https://support.apple.com/es-es
 python -m scripts.bot_service
 ```
 
-### How It Works (v1.0.0)
+### How It Works
 
 The monitoring and notification system works as follows:
 
@@ -169,6 +170,23 @@ The monitoring and notification system works as follows:
 7. Records every successfully notified block and its content-addressed details in
    `data/crazyones.db`
 8. Users can also manually request latest updates using `/updates` command
+
+#### Scraping failures and retries
+
+The monitor reuses HTTP connections and checks up to four locales concurrently.
+When Apple provides `ETag` or `Last-Modified`, the monitor uses them on subsequent
+requests and skips parsing when Apple returns `304 Not Modified`.
+
+A `400 Bad Request` is retried once for any locale. Temporary connection errors,
+timeouts, HTTP `408`, `429`, and `5xx` responses use bounded retries with backoff.
+If a locale still fails, the monitor keeps its last valid updates, checks the
+remaining locales, and retries it on the next scheduled scan. If language
+discovery fails, the monitor uses its saved catalog. With an administrator
+configured, scraping alerts stay pending until Telegram accepts them.
+
+The scan summary reports duration, download attempts, cached pages, failed
+locales, and peak process memory on Linux and macOS. Debug logging adds
+separate download and parse times.
 
 **Telegram Bot Features:**
 - Users can subscribe by sending `/start` to the bot and immediately receive the
@@ -288,6 +306,9 @@ runtime state. Set `CRAZYONES_DATABASE` to use a database path other than
 SQLite uses foreign keys, WAL journaling, a busy timeout, and indexed language,
 subscription, update-hash, and pending-job lookups. Keep the `data` directory on
 persistent storage when running in Docker.
+
+Version 2.0.3 upgrades existing SQLite databases automatically at startup to store
+HTTP validators for localized pages.
 
 ### Configuration
 

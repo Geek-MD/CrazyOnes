@@ -7,12 +7,13 @@ import json
 import os
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 DATABASE_FILE = Path(os.environ.get("CRAZYONES_DATABASE", "data/crazyones.db"))
+SCHEMA_VERSION = 2
 
 _RUNTIME_JSON = (
     "language_urls.json",
@@ -71,6 +72,12 @@ def _create_schema(connection: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_updates_recent
             ON localized_updates(language_code, is_current, source_position);
         CREATE INDEX IF NOT EXISTS idx_updates_hash ON localized_updates(update_hash);
+        CREATE TABLE IF NOT EXISTS scrape_validators (
+            language_code TEXT PRIMARY KEY REFERENCES languages(code) ON DELETE CASCADE,
+            source_url TEXT NOT NULL,
+            etag TEXT,
+            last_modified TEXT
+        );
 
         CREATE TABLE IF NOT EXISTS subscriptions (
             chat_id TEXT PRIMARY KEY,
@@ -120,7 +127,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             context_json TEXT NOT NULL,
             notified_at TEXT
         );
-        PRAGMA user_version = 1;
+        PRAGMA user_version = 2;
         """
     )
 
@@ -219,14 +226,17 @@ def initialize_database(path: Path | str | None = None) -> Path:
     """Create the database, importing and then deleting obsolete JSON on first run."""
     database = Path(path) if path is not None else DATABASE_FILE
     if database.exists():
-        with _connect(database) as connection:
-            _create_schema(connection)
+        with closing(_connect(database)) as connection:
+            if connection.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+                _create_schema(connection)
+            elif connection.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                connection.execute("PRAGMA journal_mode = WAL")
         return database
     database.parent.mkdir(parents=True, exist_ok=True)
     temporary = database.with_suffix(database.suffix + ".migrating")
     temporary.unlink(missing_ok=True)
     try:
-        with _connect(temporary) as connection:
+        with closing(_connect(temporary)) as connection:
             _create_schema(connection)
             with connection:
                 _import_legacy(connection, database.parent)
@@ -249,13 +259,15 @@ def initialize_database(path: Path | str | None = None) -> Path:
             updates_dir.rmdir()
         except OSError:
             pass
-    return database
+    return initialize_database(database)
 
 
 @contextmanager
 def connection() -> Iterator[sqlite3.Connection]:
-    database = initialize_database()
-    with _connect(database) as database_connection:
+    path = DATABASE_FILE
+    if not path.exists():
+        initialize_database(path)
+    with closing(_connect(path)) as database_connection, database_connection:
         yield database_connection
 
 
@@ -273,13 +285,12 @@ def save_languages(languages: dict[str, str]) -> None:
     now = utc_now()
     with connection() as db, db:
         existing = set(languages)
-        for code, url in languages.items():
-            db.execute(
-                "INSERT INTO languages(code, source_url, updated_at) VALUES (?, ?, ?) "
-                "ON CONFLICT(code) DO UPDATE SET source_url=excluded.source_url, "
-                "updated_at=excluded.updated_at",
-                (code, url, now),
-            )
+        db.executemany(
+            "INSERT INTO languages(code, source_url, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(code) DO UPDATE SET source_url=excluded.source_url, "
+            "updated_at=excluded.updated_at WHERE languages.source_url<>excluded.source_url",
+            ((code, url, now) for code, url in languages.items()),
+        )
         if existing:
             placeholders = ",".join("?" for _ in existing)
             db.execute(
@@ -312,34 +323,112 @@ def save_tracking(tracking: dict[str, dict[str, str]]) -> None:
             )
 
 
-def save_updates(language_code: str, updates: list[dict[str, Any]]) -> None:
+def save_updates(
+    language_code: str,
+    updates: list[dict[str, Any]],
+    db: sqlite3.Connection | None = None,
+) -> None:
+    if db is None:
+        with connection() as opened:
+            save_updates(language_code, updates, opened)
+        return
     now = utc_now()
-    with connection() as db, db:
+    db.execute(
+        "UPDATE localized_updates SET is_current=0 WHERE language_code=? AND is_current=1",
+        (language_code,),
+    )
+    for position, item in enumerate(updates):
+        signature = _signature(item)
         db.execute(
-            "UPDATE localized_updates SET is_current=0 WHERE language_code=?",
-            (language_code,),
+            "INSERT INTO localized_updates(language_code, source_position, name, target, "
+            "release_date, info_url, signature, update_hash, first_seen_at, last_seen_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(language_code, signature) "
+            "DO UPDATE SET source_position=excluded.source_position, last_seen_at=excluded.last_seen_at, "
+            "is_current=1",
+            (
+                language_code,
+                position,
+                str(item.get("name", "")),
+                str(item.get("target", "")),
+                item.get("date"),
+                item.get("url"),
+                signature,
+                _update_hash(signature),
+                now,
+                now,
+            ),
         )
-        for position, item in enumerate(updates):
-            signature = _signature(item)
-            db.execute(
-                "INSERT INTO localized_updates(language_code, source_position, name, target, "
-                "release_date, info_url, signature, update_hash, first_seen_at, last_seen_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(language_code, signature) "
-                "DO UPDATE SET source_position=excluded.source_position, last_seen_at=excluded.last_seen_at, "
-                "is_current=1",
-                (
-                    language_code,
-                    position,
-                    str(item.get("name", "")),
-                    str(item.get("target", "")),
-                    item.get("date"),
-                    item.get("url"),
-                    signature,
-                    _update_hash(signature),
-                    now,
-                    now,
-                ),
+
+
+def save_scraped_updates(
+    language_code: str,
+    source_url: str,
+    table_hash: str,
+    updates: list[dict[str, Any]],
+    *,
+    etag: str | None = None,
+    last_modified: str | None = None,
+    force: bool = False,
+    notify: bool = True,
+) -> bool:
+    """Commit a refreshed table and queue its notification together."""
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT source_url, current_table_hash FROM languages WHERE code=?",
+            (language_code,),
+        ).fetchone()
+        if row is None or row["source_url"] != source_url:
+            raise ValueError(
+                f"Language URL changed during the scan for {language_code}"
             )
+        previous_hash: str | None = row["current_table_hash"]
+        changed = previous_hash != table_hash
+        if changed or force:
+            now = utc_now()
+            save_updates(language_code, updates, db)
+            db.execute(
+                "UPDATE languages SET current_table_hash=?, last_checked_at=?, updated_at=? WHERE code=?",
+                (table_hash, now, now, language_code),
+            )
+            if changed and notify:
+                enqueue_job("updates", {"updated_languages": [language_code]}, db)
+        if etag or last_modified:
+            db.execute(
+                "INSERT INTO scrape_validators(language_code, source_url, etag, last_modified) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(language_code) DO UPDATE SET "
+                "source_url=excluded.source_url, etag=excluded.etag, last_modified=excluded.last_modified "
+                "WHERE scrape_validators.source_url<>excluded.source_url OR "
+                "scrape_validators.etag IS NOT excluded.etag OR "
+                "scrape_validators.last_modified IS NOT excluded.last_modified",
+                (language_code, source_url, etag, last_modified),
+            )
+        else:
+            db.execute(
+                "DELETE FROM scrape_validators WHERE language_code=?", (language_code,)
+            )
+        return changed
+
+
+def load_scrape_validators() -> dict[str, tuple[str, dict[str, str]]]:
+    with connection() as db:
+        rows = db.execute(
+            "SELECT language_code, source_url, etag, last_modified FROM scrape_validators"
+        )
+        return {
+            row["language_code"]: (
+                row["source_url"],
+                {
+                    header: row[column]
+                    for header, column in (
+                        ("If-None-Match", "etag"),
+                        ("If-Modified-Since", "last_modified"),
+                    )
+                    if row[column]
+                },
+            )
+            for row in rows
+        }
 
 
 def load_updates(language_code: str) -> list[dict[str, Any]]:
@@ -364,13 +453,19 @@ def load_updates(language_code: str) -> list[dict[str, Any]]:
     return result
 
 
-def load_subscriptions() -> dict[str, dict[str, Any]]:
+def load_subscriptions(
+    active_languages: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    query = "SELECT chat_id, payload_json FROM subscriptions"
+    if active_languages is not None:
+        if not active_languages:
+            return {}
+        placeholders = ",".join("?" for _ in active_languages)
+        query += f" WHERE active=1 AND language_code IN ({placeholders})"
     with connection() as db:
         return {
             row["chat_id"]: json.loads(row["payload_json"])
-            for row in db.execute(
-                "SELECT chat_id, payload_json FROM subscriptions ORDER BY chat_id"
-            )
+            for row in db.execute(query + " ORDER BY chat_id", active_languages or [])
         }
 
 
@@ -405,7 +500,7 @@ def save_subscriptions(
 
 def save_subscription(chat_id: str, item: dict[str, Any]) -> None:
     """Insert or update one subscription without rewriting unrelated subscribers."""
-    with connection() as db, db:
+    with connection() as db:
         db.execute(
             "INSERT INTO subscriptions(chat_id, language_code, active, chat_username, "
             "payload_json, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
@@ -421,6 +516,15 @@ def save_subscription(chat_id: str, item: dict[str, Any]) -> None:
                 utc_now(),
             ),
         )
+
+
+def update_delivery_markers(
+    db: sqlite3.Connection, chat_id: str, item: dict[str, Any], expected_payload: str
+) -> None:
+    db.execute(
+        "UPDATE subscriptions SET payload_json=?, updated_at=? WHERE chat_id=? AND payload_json=?",
+        (json.dumps(item, ensure_ascii=False), utc_now(), chat_id, expected_payload),
+    )
 
 
 def load_update_blocks() -> dict[str, dict[str, dict[str, Any]]]:
@@ -448,15 +552,14 @@ def save_update_block(
     db: sqlite3.Connection | None = None,
 ) -> None:
     def write(target: sqlite3.Connection) -> None:
-        target.execute(
+        inserted = target.execute(
             "INSERT OR IGNORE INTO update_blocks(language_code, block_hash, update_count, created_at) "
             "VALUES (?, ?, ?, ?)",
             (language, block_hash, len(signatures), utc_now()),
         )
-        block_id = target.execute(
-            "SELECT id FROM update_blocks WHERE language_code=? AND block_hash=?",
-            (language, block_hash),
-        ).fetchone()[0]
+        if inserted.rowcount == 0:
+            return
+        block_id = inserted.lastrowid
         target.executemany(
             "INSERT OR IGNORE INTO update_block_items(block_id, position, update_signature) "
             "VALUES (?, ?, ?)",
@@ -506,6 +609,7 @@ def enqueue_job(
 
 def claim_jobs(job_type: str) -> tuple[list[int], list[dict[str, Any]]]:
     with connection() as db, db:
+        db.execute("BEGIN IMMEDIATE")
         rows = db.execute(
             "SELECT id, payload_json FROM jobs WHERE job_type=? AND status='pending' ORDER BY id",
             (job_type,),
@@ -517,6 +621,14 @@ def claim_jobs(job_type: str) -> tuple[list[int], list[dict[str, Any]]]:
                 [(item,) for item in ids],
             )
         return ids, [json.loads(row["payload_json"]) for row in rows]
+
+
+def requeue_interrupted_jobs(job_type: str) -> None:
+    with connection() as db:
+        db.execute(
+            "UPDATE jobs SET status='pending' WHERE job_type=? AND status='processing'",
+            (job_type,),
+        )
 
 
 def finish_jobs(ids: list[int], success: bool) -> None:
@@ -553,19 +665,15 @@ def add_scraping_error(
             add_scraping_error(source, message, context, occurred_at, opened)
 
 
-def claim_scraping_errors() -> list[dict[str, Any]]:
-    with connection() as db, db:
+def load_pending_scraping_errors() -> list[dict[str, Any]]:
+    with connection() as db:
         rows = db.execute(
             "SELECT id, occurred_at, source, message, context_json FROM scraping_errors "
-            "WHERE notified_at IS NULL ORDER BY id"
+            "WHERE notified_at IS NULL ORDER BY id LIMIT 10"
         ).fetchall()
-        now = utc_now()
-        db.executemany(
-            "UPDATE scraping_errors SET notified_at=? WHERE id=?",
-            [(now, row["id"]) for row in rows],
-        )
     return [
         {
+            "id": row["id"],
             "timestamp": row["occurred_at"],
             "source": row["source"],
             "message": row["message"],
@@ -573,3 +681,12 @@ def claim_scraping_errors() -> list[dict[str, Any]]:
         }
         for row in rows
     ]
+
+
+def acknowledge_scraping_errors(ids: list[int]) -> None:
+    now = utc_now()
+    with connection() as db:
+        db.executemany(
+            "UPDATE scraping_errors SET notified_at=? WHERE id=?",
+            ((now, error_id) for error_id in ids),
+        )

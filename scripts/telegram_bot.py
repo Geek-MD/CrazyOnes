@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -383,7 +384,9 @@ def get_translation(lang_code: str, key: str, **kwargs: Any) -> str:
     return result
 
 
-def load_subscriptions() -> dict[str, dict[str, Any]]:
+def load_subscriptions(
+    active_languages: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
     """
     Load subscriptions from JSON file.
 
@@ -396,7 +399,7 @@ def load_subscriptions() -> dict[str, dict[str, Any]]:
             last_update_signature: Signature of latest delivered update
     """
     if SUBSCRIPTIONS_FILE == "data/subscriptions.json":
-        return database.load_subscriptions()
+        return database.load_subscriptions(active_languages)
     path = Path(SUBSCRIPTIONS_FILE)
     if not path.exists():
         return {}
@@ -869,7 +872,11 @@ def load_update_blocks() -> dict[str, dict[str, dict[str, Any]]]:
         return data
 
 
-def register_update_block(language_code: str, updates: list[dict[str, Any]]) -> str:
+def register_update_block(
+    language_code: str,
+    updates: list[dict[str, Any]],
+    db: sqlite3.Connection | None = None,
+) -> str:
     """Persist an update block for a language and return its content hash."""
     block_hash = build_updates_block_hash(updates)
     if UPDATE_BLOCKS_FILE == "data/update_blocks.json":
@@ -877,6 +884,7 @@ def register_update_block(language_code: str, updates: list[dict[str, Any]]) -> 
             language_code,
             block_hash,
             [build_update_signature(item) for item in updates],
+            db,
         )
         return block_hash
     registry = load_update_blocks()
@@ -896,13 +904,22 @@ def register_update_block(language_code: str, updates: list[dict[str, Any]]) -> 
 
 
 def record_notified_block(
-    subscription: dict[str, Any], language_code: str, updates: list[dict[str, Any]]
+    subscription: dict[str, Any],
+    language_code: str,
+    updates: list[dict[str, Any]],
+    *,
+    updates_newest_first: bool = False,
+    db: sqlite3.Connection | None = None,
 ) -> None:
     """Record the exact block of updates successfully informed to a subscriber."""
     if not updates:
         return
     signatures = [build_update_signature(item) for item in updates]
-    newest_signature = _newest_signature_for_language(language_code, signatures)
+    newest_signature = (
+        signatures[0]
+        if updates_newest_first
+        else _newest_signature_for_language(language_code, signatures)
+    )
     if newest_signature:
         subscription["last_notified_update_signature"] = newest_signature
         subscription["last_notified_update_hash"] = hashlib.sha256(
@@ -910,7 +927,7 @@ def record_notified_block(
         ).hexdigest()
         subscription["last_notified_at"] = utc_now_isoformat()
 
-    block_hash = register_update_block(language_code, updates)
+    block_hash = register_update_block(language_code, updates, db)
     history = subscription.setdefault("notified_update_blocks", [])
     if not isinstance(history, list):
         history = []
@@ -922,6 +939,35 @@ def record_notified_block(
         history.append(
             {"language_code": language_code, "hash": block_hash, "count": len(updates)}
         )
+
+
+def save_delivery_state(
+    chat_id: str,
+    previous: dict[str, Any],
+    markers: dict[str, Any],
+    language_code: str,
+    new_updates: list[dict[str, Any]] | None = None,
+) -> None:
+    """Persist markers without overwriting a subscription changed during sending."""
+    subscription = previous | markers
+    if SUBSCRIPTIONS_FILE == "data/subscriptions.json":
+        expected = json.dumps(previous, ensure_ascii=False)
+        with database.connection() as db:
+            if new_updates:
+                record_notified_block(
+                    subscription,
+                    language_code,
+                    new_updates,
+                    updates_newest_first=True,
+                    db=db,
+                )
+            database.update_delivery_markers(db, chat_id, subscription, expected)
+    else:
+        if new_updates:
+            record_notified_block(
+                subscription, language_code, new_updates, updates_newest_first=True
+            )
+        save_subscription(chat_id, subscription)
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1890,26 +1936,18 @@ async def version_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 def _run_rebuild() -> None:
     """
-    Synchronous helper that regenerates all security update JSON files.
-
-    Runs the Apple Updates scraper to refresh language URLs, then forces a
-    full re-download and re-parse of every language page so that the
-    ``data/updates/<lang>.json`` files are up to date.
+    Refresh the language catalog and force a full scrape.
     """
     try:
         from .monitor_apple_updates import (  # type: ignore[import-not-found,no-redef]  # noqa: I001
             load_language_urls as monitor_load_language_urls,
-            load_tracking_data,
-            process_language_url,
-            save_tracking_data,
+            scan_languages,
         )
         from .scrape_apple_updates import main as scrape_main  # type: ignore[import-not-found,no-redef]
     except ImportError:
         from monitor_apple_updates import (  # type: ignore[import-not-found,no-redef]  # noqa: I001
             load_language_urls as monitor_load_language_urls,
-            load_tracking_data,
-            process_language_url,
-            save_tracking_data,
+            scan_languages,
         )
         from scrape_apple_updates import main as scrape_main  # type: ignore[import-not-found,no-redef]
 
@@ -1918,12 +1956,9 @@ def _run_rebuild() -> None:
 
     # Step 2: Force-regenerate all update JSON files
     language_urls = monitor_load_language_urls()
-    tracking_data = load_tracking_data()
-
-    for lang_code, url in language_urls.items():
-        process_language_url(lang_code, url, tracking_data, force_update=True)
-
-    save_tracking_data(tracking_data)
+    failed = scan_languages(language_urls, force=True, notify=False)
+    if failed:
+        raise RuntimeError(f"Failed to rebuild {failed} language page(s)")
 
 
 async def rebuild_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

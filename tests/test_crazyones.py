@@ -351,49 +351,31 @@ def test_generate_systemd_service_content():
     print("  ✓ Systemd service file generation works correctly")
 
 
-def test_run_monitoring_cycle_creates_trigger_for_updated_languages():
-    """The production daemon cycle must hand detected changes to the bot service."""
-    language_urls = {
-        "en-us": "https://support.apple.com/en-us/100100",
-        "es-cl": "https://support.apple.com/es-cl/100100",
-    }
-    tracking_data = {
-        language_code: {"url": url, "hash": "previous"}
-        for language_code, url in language_urls.items()
-    }
-
-    with (
-        patch("crazyones.scrape_apple_updates"),
-        patch("crazyones.load_language_urls", return_value=language_urls),
-        patch("crazyones.load_tracking_data", return_value=tracking_data),
-        patch("crazyones.detect_changes", return_value=[]),
-        patch("crazyones.process_language_url", side_effect=[False, True]),
-        patch("crazyones.save_tracking_data") as save_tracking,
-        patch("crazyones.create_update_trigger") as create_trigger,
-    ):
-        run_monitoring_cycle("https://support.apple.com/en-us/100100")
-
-    save_tracking.assert_called_once_with(tracking_data)
-    create_trigger.assert_called_once_with(["es-cl"])
-
-
-def test_run_monitoring_cycle_skips_trigger_without_updates():
-    """An unchanged monitoring cycle must not create notification work."""
+def test_run_monitoring_cycle_uses_saved_catalog_if_discovery_fails():
     language_urls = {"en-us": "https://support.apple.com/en-us/100100"}
-    tracking_data = {"en-us": {"url": language_urls["en-us"], "hash": "unchanged"}}
 
     with (
-        patch("crazyones.scrape_apple_updates"),
+        patch("crazyones.scrape_apple_updates", side_effect=OSError("network down")),
         patch("crazyones.load_language_urls", return_value=language_urls),
-        patch("crazyones.load_tracking_data", return_value=tracking_data),
-        patch("crazyones.detect_changes", return_value=[]),
-        patch("crazyones.process_language_url", return_value=False),
-        patch("crazyones.save_tracking_data"),
-        patch("crazyones.create_update_trigger") as create_trigger,
+        patch("crazyones.report_scraping_failure") as report,
+        patch("crazyones.scan_languages") as scan,
+    ):
+        run_monitoring_cycle(language_urls["en-us"])
+
+    report.assert_called_once()
+    scan.assert_called_once_with(language_urls)
+
+
+def test_run_monitoring_cycle_retries_discovery_if_no_catalog():
+    with (
+        patch("crazyones.scrape_apple_updates", side_effect=OSError("network down")),
+        patch("crazyones.load_language_urls", return_value={}),
+        patch("crazyones.report_scraping_failure"),
+        patch("crazyones.scan_languages") as scan,
     ):
         run_monitoring_cycle("https://support.apple.com/en-us/100100")
 
-    create_trigger.assert_not_called()
+    scan.assert_not_called()
 
 
 def main():
@@ -414,8 +396,8 @@ def main():
     test_parse_arguments_with_short_url()
     test_parse_arguments_with_config()
     test_generate_systemd_service_content()
-    test_run_monitoring_cycle_creates_trigger_for_updated_languages()
-    test_run_monitoring_cycle_skips_trigger_without_updates()
+    test_run_monitoring_cycle_uses_saved_catalog_if_discovery_fails()
+    test_run_monitoring_cycle_retries_discovery_if_no_catalog()
 
     print("\n=== All tests passed ===")
 

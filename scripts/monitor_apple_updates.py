@@ -1,35 +1,21 @@
 #!/usr/bin/env python3
 """
-Module to monitor changes in language_urls.json and scrape Apple security updates.
+Fetch localized Apple security tables and keep their last valid contents.
 
-This module monitors the language_urls.json file created by scrape_apple_updates.py
-and scrapes the security updates table from each language page. For each language,
-it extracts the table data (name with URL, target, date) and saves it to individual
-JSON files.
-
-Change Detection Strategy:
---------------------------
-This module uses content hashing to efficiently detect changes:
-
-1. **Download**: Always downloads content from each URL (HTTP request is necessary)
-2. **Extract and hash**: Computes SHA256 from the security-updates table only
-3. **Compare**: Compares hash with stored hash from previous run
-4. **Skip or Process**:
-   - If hash MATCHES → table unchanged, skip persistence and notification
-   - If hash DIFFERS → table changed, persist the extracted updates
-
-This approach optimizes performance by:
-- Ignoring page changes outside the security-updates table
-- Avoiding unnecessary JSON writes and notification triggers
-- Still making necessary HTTP requests to check for updates
-
-The tracking data stores both the URL and its content hash, allowing the system
-to handle URL changes while still benefiting from content-based optimization.
+Conditional HTTP requests avoid downloading and parsing unchanged pages when
+validators are available. A hash of the normalized table detects changes in
+fresh HTML. New tables and their notification jobs are committed together.
 """
 
 import hashlib
 import json
+import logging
+import time
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import urljoin
 
@@ -45,16 +31,21 @@ try:
     # Try relative import (when used as a module)
     from .utils import (  # type: ignore[import-not-found,no-redef]  # noqa: I001
         create_scraping_error_trigger as create_error_trigger,
-        get_user_agent_headers,
+        fetch_apple_page,
+        peak_rss_mib,
         parse_date_to_iso,
     )
 except ImportError:
     # Fall back to absolute import (when run directly)
     from utils import (  # type: ignore[import-not-found,no-redef]  # noqa: I001
         create_scraping_error_trigger as create_error_trigger,
-        get_user_agent_headers,
+        fetch_apple_page,
+        peak_rss_mib,
         parse_date_to_iso,
     )
+
+logger = logging.getLogger(__name__)
+MAX_DOWNLOADS = 4
 
 
 def get_project_root() -> Path:
@@ -163,27 +154,6 @@ def compute_updates_hash(updates: list[dict[str, Any]]) -> str:
         updates, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )
     return compute_content_hash(canonical_table)
-
-
-def fetch_page_content(url: str) -> str:
-    """
-    Fetch page content with proper User-Agent.
-
-    Args:
-        url: URL to fetch
-
-    Returns:
-        HTML content of the page
-
-    Raises:
-        requests.RequestException: If the request fails
-    """
-    headers = get_user_agent_headers()
-
-    response = requests.get(url, headers=headers, timeout=30)
-    response.raise_for_status()
-
-    return response.text
 
 
 def extract_security_updates_table(
@@ -380,146 +350,145 @@ def detect_changes(
     return changed_languages
 
 
-def process_language_url(
-    lang_code: str,
+@dataclass
+class ScanMetrics:
+    requests: int = 0
+    _lock: Lock = field(default_factory=Lock)
+
+    def count_attempt(self) -> None:
+        with self._lock:
+            self.requests += 1
+
+
+@dataclass
+class ScrapedPage:
+    updates: list[dict[str, Any]]
+    etag: str | None
+    last_modified: str | None
+
+
+def _download_updates(
     url: str,
-    tracking_data: dict[str, dict[str, str]],
-    force_update: bool = False,
-) -> bool:
-    """
-    Process a single language URL: fetch, parse, and save updates.
-
-    Implements table-based change detection:
-    1. Always downloads content from the URL (HTTP request is necessary)
-    2. Extracts the security-updates table
-    3. Computes SHA256 from the normalized extracted rows
-    4. If the hash matches, skips writing data and notification triggers
-
-    This avoids false notifications when Apple changes content elsewhere on the page.
-
-    Args:
-        lang_code: Language code
-        url: URL to process
-        tracking_data: Current tracking data with content hashes
-        force_update: If True, process even if content hasn't changed
-
-    Returns:
-        True if processing was successful and updates were found
-    """
-    try:
-        print(f"Processing {lang_code}: {url}")
-        html_content = fetch_page_content(url)
-
-        # Hash only the extracted table so unrelated page changes do not create
-        # false update notifications.
-        updates = extract_security_updates_table(html_content, url)
-        content_hash = compute_updates_hash(updates)
-
-        # Check if content has changed (unless force_update is True)
-        if not force_update:
-            if lang_code in tracking_data:
-                if tracking_data[lang_code].get("hash") == content_hash:
-                    print(f"  ⊙ No content changes detected for {lang_code}")
-                    # Update tracking data with current URL (in case URL changed)
-                    tracking_data[lang_code] = {"url": url, "hash": content_hash}
-                    return False
-
-        if updates:
-            # Save to JSON file
-            save_updates_to_json(updates, lang_code)
-            print(f"  ✓ Saved {len(updates)} updates for {lang_code}")
-
-            # Update tracking data
-            tracking_data[lang_code] = {"url": url, "hash": content_hash}
-
-            return True
-        else:
-            print(f"  ⚠ No updates found for {lang_code}")
-            # Still update tracking data to avoid repeated attempts
-            tracking_data[lang_code] = {"url": url, "hash": content_hash}
-            return False
-
-    except Exception as e:
-        error_message = f"Error processing {lang_code}: {e}"
-        print(f"  ✗ {error_message}")
-        create_error_trigger(
-            get_project_root(),
-            "monitor_apple_updates",
-            error_message,
-            {"language_code": lang_code, "url": url},
+    session: requests.Session,
+    validators: dict[str, str],
+    metrics: ScanMetrics,
+) -> ScrapedPage | None:
+    started = time.monotonic()
+    response = fetch_apple_page(
+        url, session, validators=validators, count_attempt=metrics.count_attempt
+    )
+    downloaded_at = time.monotonic()
+    if response.status_code == 304 and validators:
+        logger.debug(
+            "Apple page unchanged: %s download=%.2fs", url, downloaded_at - started
         )
-        return False
+        return None
+    updates = extract_security_updates_table(response.text, response.url)
+    logger.debug(
+        "Scraped %s: download=%.2fs parse=%.2fs rows=%d",
+        url,
+        downloaded_at - started,
+        time.monotonic() - downloaded_at,
+        len(updates),
+    )
+    if not updates:
+        raise ValueError("No security updates found in the page")
+    return ScrapedPage(
+        updates,
+        response.headers.get("ETag") if not response.history else None,
+        response.headers.get("Last-Modified") if not response.history else None,
+    )
+
+
+def report_scraping_failure(source: str, error: Exception, **context: str) -> None:
+    """Keep failures visible even if writing the administrative alert also fails."""
+    logger.warning("%s failed (%s): %s", source, context, error)
+    try:
+        create_error_trigger(get_project_root(), source, str(error), context)
+    except Exception:
+        logger.exception("Could not save scraping alert")
+
+
+def scan_languages(
+    language_urls: dict[str, str], *, force: bool = False, notify: bool = True
+) -> int:
+    """Fetch and parse with bounded concurrency, persisting each result in turn."""
+    if not language_urls:
+        return 0
+    failed = updated = cached = 0
+    started = time.monotonic()
+    metrics = ScanMetrics()
+    saved_validators = {} if force else database.load_scrape_validators()
+    languages = iter(language_urls.items())
+    workers = min(MAX_DOWNLOADS, len(language_urls))
+    with ExitStack() as stack:
+        sessions = [stack.enter_context(requests.Session()) for _ in range(workers)]
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
+
+        def queue(code: str, url: str, session: requests.Session) -> None:
+            saved_url, validators = saved_validators.get(code, ("", {}))
+            future = pool.submit(
+                _download_updates,
+                url,
+                session,
+                validators if url == saved_url else {},
+                metrics,
+            )
+            pending[future] = (code, url, session)
+
+        pending: dict[Future[ScrapedPage | None], tuple[str, str, requests.Session]]
+        pending = {}
+        for session, (code, url) in zip(sessions, languages, strict=False):
+            queue(code, url, session)
+        while pending:
+            future = next(as_completed(pending))
+            code, url, session = pending.pop(future)
+            next_language = next(languages, None)
+            if next_language is not None:
+                next_code, next_url = next_language
+                queue(next_code, next_url, session)
+            try:
+                page = future.result()
+                if page is None:
+                    cached += 1
+                    continue
+                if database.save_scraped_updates(
+                    code,
+                    url,
+                    compute_updates_hash(page.updates),
+                    page.updates,
+                    etag=page.etag,
+                    last_modified=page.last_modified,
+                    force=force,
+                    notify=notify,
+                ):
+                    updated += 1
+            except Exception as error:
+                failed += 1
+                report_scraping_failure(
+                    "monitor_apple_updates", error, language_code=code, url=url
+                )
+
+    logger.info(
+        "Apple scan finished in %.2fs: checked=%d requests=%d cached=%d "
+        "changed=%d failed=%d peak_rss_mib=%s",
+        time.monotonic() - started,
+        len(language_urls),
+        metrics.requests,
+        cached,
+        updated,
+        failed,
+        peak_rss_mib(),
+    )
+    return failed
 
 
 def main() -> None:
-    """Main function to orchestrate the monitoring and scraping process."""
-    print("=== Apple Security Updates Monitor ===\n")
-
-    # Load language URLs
-    try:
-        language_urls = load_language_urls()
-        print(f"Loaded {len(language_urls)} language URLs\n")
-    except FileNotFoundError as e:
-        error_message = str(e)
-        print(f"Error: {error_message}")
-        print(
-            "Please run scrape_apple_updates.py first to generate "
-            "data/language_urls.json"
-        )
-        create_error_trigger(
-            get_project_root(),
-            "monitor_apple_updates",
-            error_message,
-            {"stage": "load_language_urls"},
-        )
-        return
-
-    # Load tracking data
-    tracking_data = load_tracking_data()
-
-    # Determine which languages need processing
-    if not tracking_data:
-        # First run - process all languages
-        print("First run detected - processing all language URLs\n")
-        languages_to_process = list(language_urls.keys())
-        force_update = True
-    else:
-        # Subsequent runs - only process changed URLs
-        print("Checking for changes...\n")
-        languages_to_process = detect_changes(language_urls, tracking_data)
-        force_update = False
-
-        if not languages_to_process:
-            print("No changes detected in language URLs.")
-            # Still check content changes for existing URLs
-            languages_to_process = list(language_urls.keys())
-            force_update = False
-
-    # Process each language URL
-    successful_count = 0
-    updated_languages = []  # Track languages with new/updated content
-    for lang_code in languages_to_process:
-        url = language_urls[lang_code]
-        if process_language_url(lang_code, url, tracking_data, force_update):
-            successful_count += 1
-            updated_languages.append(lang_code)
-
-    # Save updated tracking data
-    save_tracking_data(tracking_data)
-
-    # Create trigger file for bot service if there are updates
-    if updated_languages:
-        create_update_trigger(updated_languages)
-        print(
-            f"\n✓ Created notification trigger for {len(updated_languages)} languages"
-        )
-
-    print("\n=== Summary ===")
-    print(f"Processed: {len(languages_to_process)} languages")
-    print(f"Successful: {successful_count} languages")
-    print("Updates saved to 'data/updates/' directory")
-    print("Tracking data saved to 'data/updates_tracking.json'")
+    """Scan the saved language catalog."""
+    database.initialize_database()
+    scan_languages(load_language_urls())
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
     main()

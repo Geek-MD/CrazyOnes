@@ -12,6 +12,7 @@ import json
 import logging
 import signal
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,11 +42,10 @@ try:
         load_config_version,
         load_subscriptions,
         load_updates_for_language,
-        record_notified_block,
         register_update_block,
         render_telegram_markdown,
         save_bot_version,
-        save_subscription,
+        save_delivery_state,
         send_version_notifications,
     )
 except ImportError:
@@ -65,11 +65,10 @@ except ImportError:
         load_config_version,
         load_subscriptions,
         load_updates_for_language,
-        record_notified_block,
         register_update_block,
         render_telegram_markdown,
         save_bot_version,
-        save_subscription,
+        save_delivery_state,
         send_version_notifications,
     )
 
@@ -108,9 +107,11 @@ class DeliveryReport:
 async def check_for_scraping_errors(application: AnyApplication) -> None:
     """Check for scraping error triggers and notify the configured admin user."""
     if SCRAPING_ERROR_TRIGGER_FILE == "data/scraping_errors_trigger.json":
-        errors = database.claim_scraping_errors()
-        if errors:
-            await send_scraping_error_notification(application, errors)
+        errors = await asyncio.to_thread(database.load_pending_scraping_errors)
+        if errors and await send_scraping_error_notification(application, errors):
+            await asyncio.to_thread(
+                database.acknowledge_scraping_errors, [error["id"] for error in errors]
+            )
         return
     trigger_path = Path(SCRAPING_ERROR_TRIGGER_FILE)
 
@@ -123,42 +124,38 @@ async def check_for_scraping_errors(application: AnyApplication) -> None:
         with open(trigger_path, encoding="utf-8") as f:
             trigger_data: dict[str, Any] = json.load(f)
 
-        trigger_path.unlink()
-
         errors = trigger_data.get("errors", [])
         if not isinstance(errors, list) or not errors:
             logger.warning("Scraping error trigger file had no errors")
+            trigger_path.unlink()
             return
 
-        await send_scraping_error_notification(application, errors)
+        if await send_scraping_error_notification(application, errors):
+            trigger_path.unlink()
 
     except Exception as e:
         logger.error(f"Error processing scraping error trigger file: {e}")
-        try:
-            trigger_path.unlink()
-        except FileNotFoundError:
-            pass
 
 
 async def send_scraping_error_notification(
     application: AnyApplication, errors: list[Any]
-) -> None:
+) -> bool:
     """Send scraping failure details to the configured administrator."""
     admin_user_id = load_admin_user_id()
 
     if not admin_user_id:
         logger.warning("Scraping error detected, but admin_user_id is not configured")
-        return
+        return False
 
     formatted_errors = []
     for idx, error in enumerate(errors[:10], 1):
         if not isinstance(error, dict):
-            formatted_errors.append(f"{idx}. {error}")
+            formatted_errors.append(f"{idx}. {error}"[:360])
             continue
 
         source = error.get("source", "unknown")
         timestamp = error.get("timestamp", "unknown time")
-        message = error.get("message", "Unknown scraping error")
+        message = str(error.get("message", "Unknown scraping error"))
         context = error.get("context", {})
         context_text = ""
         if isinstance(context, dict) and context:
@@ -167,10 +164,12 @@ async def send_scraping_error_notification(
             )
 
         formatted_errors.append(
-            f"{idx}. Source: {source}\n"
-            f"   Time: {timestamp}\n"
-            f"   Error: {message}"
-            f"{context_text}"
+            (
+                f"{idx}. Source: {source}\n"
+                f"   Time: {timestamp}\n"
+                f"   Error: {message[:160]}"
+                f"{context_text}"
+            )[:360]
         )
 
     omitted_count = len(errors) - len(formatted_errors)
@@ -187,6 +186,7 @@ async def send_scraping_error_notification(
 
     await application.bot.send_message(chat_id=int(admin_user_id), text=message)
     logger.info(f"Sent scraping error notification to admin {admin_user_id}")
+    return True
 
 
 def signal_handler(signum: int, frame: object) -> None:
@@ -210,7 +210,7 @@ async def check_for_new_updates(application: AnyApplication) -> None:
         TRIGGER_FILE == "data/new_updates_trigger.json"
         and PROCESSING_TRIGGER_FILE == "data/new_updates_trigger.processing.json"
     ):
-        job_ids, payloads = database.claim_jobs("updates")
+        job_ids, payloads = await asyncio.to_thread(database.claim_jobs, "updates")
         if not job_ids:
             return
         updated_languages = sorted(
@@ -220,10 +220,13 @@ async def check_for_new_updates(application: AnyApplication) -> None:
                 for language in payload.get("updated_languages", [])
             }
         )
-        completed = bool(updated_languages) and await send_new_updates_to_subscribers(
-            application, updated_languages
-        )
-        database.finish_jobs(job_ids, completed)
+        completed = False
+        try:
+            completed = not updated_languages or await send_new_updates_to_subscribers(
+                application, updated_languages
+            )
+        finally:
+            await asyncio.to_thread(database.finish_jobs, job_ids, completed)
         return
 
     trigger_path = Path(TRIGGER_FILE)
@@ -309,7 +312,13 @@ async def _send_new_updates_to_subscribers(
         application: The Telegram application instance
         updated_languages: List of language codes that have new updates
     """
-    subscriptions = load_subscriptions()
+    started = time.monotonic()
+    active_languages = set(updated_languages)
+    subscriptions = await asyncio.to_thread(
+        load_subscriptions, sorted(active_languages)
+    )
+    updates_by_language: dict[str, list[dict[str, Any]]] = {}
+    block_by_language: dict[str, str] = {}
     report = DeliveryReport()
 
     if not subscriptions:
@@ -324,11 +333,14 @@ async def _send_new_updates_to_subscribers(
             continue
 
         language_code = subscription_data.get("language_code")
-        if not language_code or language_code not in updated_languages:
+        if not language_code or language_code not in active_languages:
             continue
 
-        # Load updates for this language
-        updates = load_updates_for_language(language_code)
+        if language_code not in updates_by_language:
+            updates_by_language[language_code] = await asyncio.to_thread(
+                load_updates_for_language, language_code
+            )
+        updates = updates_by_language[language_code]
 
         if not updates:
             report.skipped += 1
@@ -373,22 +385,34 @@ async def _send_new_updates_to_subscribers(
             report.skipped += 1
             continue
 
+        if language_code not in block_by_language:
+            block_by_language[language_code] = await asyncio.to_thread(
+                register_update_block, language_code, updates
+            )
+        block_hash = block_by_language[language_code]
+        latest_id = updates[0].get("id")
+        markers: dict[str, Any] = {
+            "last_update_signature": latest_signature,
+            "last_update_block_hash": block_hash,
+        }
+        if isinstance(latest_id, int):
+            markers["last_update_id"] = latest_id
+
         if not new_updates:
+            report.up_to_date += 1
+            if all(
+                subscription_data.get(key) == value for key, value in markers.items()
+            ):
+                continue
             if not marker_found:
                 logger.warning(
                     f"Previous update marker missing for chat {chat_id} "
                     f"(lang: {language_code}); resetting baseline"
                 )
-            subscriptions[chat_id]["last_update_signature"] = latest_signature
-            subscriptions[chat_id]["last_update_block_hash"] = register_update_block(
-                language_code, updates
-            )
-            latest_id = updates[0].get("id")
-            if isinstance(latest_id, int):
-                subscriptions[chat_id]["last_update_id"] = latest_id
             subscriptions_changed = True
-            report.up_to_date += 1
-            save_subscription(chat_id, subscriptions[chat_id])
+            await asyncio.to_thread(
+                save_delivery_state, chat_id, subscription_data, markers, language_code
+            )
             continue
 
         # Send notification
@@ -397,21 +421,18 @@ async def _send_new_updates_to_subscribers(
                 application, chat_id, language_code, new_updates
             )
 
-            subscriptions[chat_id]["last_update_signature"] = latest_signature
-            subscriptions[chat_id]["last_update_block_hash"] = register_update_block(
-                language_code, updates
+            # Record each successful send before moving on to the next chat.
+            await asyncio.to_thread(
+                save_delivery_state,
+                chat_id,
+                subscription_data,
+                markers,
+                language_code,
+                new_updates,
             )
-            record_notified_block(subscriptions[chat_id], language_code, new_updates)
-            latest_id = updates[0].get("id")
-            if isinstance(latest_id, int):
-                subscriptions[chat_id]["last_update_id"] = latest_id
             notification_count += 1
             report.notified += 1
             subscriptions_changed = True
-            # Persist each confirmed delivery immediately. If the service crashes
-            # while processing later subscribers, this chat will not be sent the
-            # same update again when the retained trigger is retried.
-            save_subscription(chat_id, subscriptions[chat_id])
 
         except Exception as e:
             logger.error(f"Error sending notification to {chat_id}: {e}")
@@ -421,6 +442,11 @@ async def _send_new_updates_to_subscribers(
         logger.info(f"Sent notifications to {notification_count} subscribers")
     elif subscriptions_changed:
         logger.info("Updated subscription markers without sending notifications")
+    logger.info(
+        "Delivery batch processed %d subscription(s) in %.2fs",
+        len(subscriptions),
+        time.monotonic() - started,
+    )
     return report
 
 
@@ -635,26 +661,18 @@ async def run_bot_service(token: str) -> None:
     check_interval = 30  # Check every 30 seconds
 
     while not _shutdown_event.is_set():
-        try:
-            # Check for scraping errors first so administrators know about failures.
-            await check_for_scraping_errors(application)
-
-            # Check for new updates
-            await check_for_new_updates(application)
-
-            # Wait for next check or shutdown
+        for check in (check_for_new_updates, check_for_scraping_errors):
             try:
-                await asyncio.wait_for(_shutdown_event.wait(), timeout=check_interval)
-                # If we get here, shutdown was triggered
-                break
-            except asyncio.TimeoutError:
-                # Timeout is normal, continue to next iteration
-                pass
+                await check(application)
+            except Exception:
+                logger.exception(
+                    "%s failed and will retry on the next poll", check.__name__
+                )
 
-        except Exception as e:
-            logger.error(f"Error in main loop: {e}", exc_info=True)
-            # Wait a bit before retrying to avoid tight error loops
-            await asyncio.sleep(5)
+        try:
+            await asyncio.wait_for(_shutdown_event.wait(), timeout=check_interval)
+        except asyncio.TimeoutError:
+            pass
 
     # Cleanup
     logger.info("Stopping bot...")
@@ -694,6 +712,7 @@ def load_config(config_file: str = "config.json") -> dict[str, str]:
 def main() -> None:
     """Main entry point for the bot service."""
     database.initialize_database()
+    database.requeue_interrupted_jobs("updates")
     # Setup signal handlers
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
