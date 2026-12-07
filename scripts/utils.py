@@ -4,14 +4,33 @@ Utility functions shared across the Apple Updates scraping modules.
 """
 
 import json
+import logging
 import re
+import sys
+import time
+from collections.abc import Callable
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+
+import requests
 
 try:
     from . import database
 except ImportError:
     import database  # type: ignore[import-not-found,no-redef]
+
+logger = logging.getLogger(__name__)
+
+
+def peak_rss_mib() -> str:
+    """Return the process peak resident memory on Linux and macOS."""
+    if sys.platform not in ("linux", "darwin"):
+        return "unavailable"
+    import resource
+
+    divisor = 1024**2 if sys.platform == "darwin" else 1024
+    return f"{resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / divisor:.1f}"
 
 
 def create_scraping_error_trigger(
@@ -75,6 +94,76 @@ def get_user_agent_headers() -> dict[str, str]:
             "Chrome/120.0.0.0 Safari/537.36"
         )
     }
+
+
+def fetch_apple_page(
+    url: str,
+    session: requests.Session,
+    *,
+    validators: dict[str, str] | None = None,
+    count_attempt: Callable[[], None] | None = None,
+) -> requests.Response:
+    """Download a page with bounded retries and keep final HTTP diagnostics."""
+    started = time.monotonic()
+    for attempt in (1, 2, 3):
+        delay: float = 2**attempt
+        try:
+            if count_attempt is not None:
+                count_attempt()
+            with session.get(
+                url,
+                headers=get_user_agent_headers() | (validators or {}),
+                timeout=(5, 30),
+            ) as response:
+                status = response.status_code
+                if status < 400:
+                    logger.debug("Fetched %s in %.2fs", url, time.monotonic() - started)
+                    return response
+
+                # Some regional URLs return a transient 400. Try once more,
+                # then leave the URL eligible for the next monitoring cycle.
+                retryable = (
+                    (status == 400 and attempt == 1)
+                    or status in (408, 429)
+                    or 500 <= status < 600
+                )
+                retry_after = response.headers.get("Retry-After")
+                if retry_after:
+                    try:
+                        seconds = (
+                            int(retry_after)
+                            if retry_after.isdigit()
+                            else (
+                                parsedate_to_datetime(retry_after)
+                                - datetime.now(timezone.utc)
+                            ).total_seconds()
+                        )
+                        delay = max(delay, seconds)
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+                if not retryable or attempt == 3 or delay > 30:
+                    logger.warning(
+                        "Apple HTTP %d after %d attempt(s), url=%s, final=%s, "
+                        "redirects=%s, retry_after=%r, response=%r",
+                        status,
+                        attempt,
+                        url,
+                        response.url,
+                        [item.status_code for item in response.history],
+                        retry_after,
+                        " ".join(response.text[:240].split()),
+                    )
+                    response.raise_for_status()
+        except (
+            requests.ConnectionError,
+            requests.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+        ) as error:
+            if attempt == 3 or isinstance(error, requests.exceptions.SSLError):
+                raise
+        logger.info("Retrying %s after %.0fs (attempt %d)", url, delay, attempt)
+        time.sleep(delay)
+    raise RuntimeError(f"HTTP retry loop exited unexpectedly for {url}")
 
 
 def parse_date_to_iso(date_str: str) -> str:

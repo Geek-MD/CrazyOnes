@@ -7,7 +7,7 @@ import asyncio
 import json
 from unittest.mock import AsyncMock
 
-from scripts import bot_service, telegram_bot
+from scripts import bot_service, database, telegram_bot
 from scripts.bot_service import (
     build_update_signature,
     get_last_update_signature,
@@ -169,3 +169,21 @@ def test_failed_trigger_is_retained_for_retry(tmp_path, monkeypatch) -> None:
     asyncio.run(bot_service.check_for_new_updates(AsyncMock()))
     assert not processing.exists()
     assert send.await_count == 2
+
+
+def test_delivery_does_not_overwrite_a_concurrent_unsubscribe(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DATABASE_FILE", tmp_path / "crazyones.db")
+    active = {"active": True, "language_code": "en-mt"}
+    data = {"name": "Update", "target": "Mac", "date": "2026-12-01"}
+    database.save_subscription("1", active)
+    database.save_subscription("2", active)
+    database.save_subscription("1", active | {"active": False})
+
+    telegram_bot.save_delivery_state("1", active, {}, "en-mt", [data])
+    telegram_bot.save_delivery_state("2", active, {}, "en-mt", [data])
+
+    subscriptions = database.load_subscriptions()
+    assert subscriptions["1"] == active | {"active": False}
+    assert subscriptions["2"][
+        "last_notified_update_hash"
+    ] == telegram_bot.build_update_hash(data)

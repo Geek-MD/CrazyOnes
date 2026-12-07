@@ -103,3 +103,37 @@ def test_sqlite_update_replacement_preserves_history(
             "SELECT name, is_current FROM localized_updates ORDER BY name"
         ).fetchall()
     assert rows == [("New", 1), ("Old", 0)]
+
+
+def test_schema_migration_preserves_an_existing_catalog(tmp_path, monkeypatch):
+    path = tmp_path / "crazyones.db"
+    monkeypatch.setattr(database, "DATABASE_FILE", path)
+    database.save_languages({"en-mt": "https://example.test"})
+    with database.connection() as db:
+        db.execute("DROP TABLE scrape_validators")
+        db.execute("PRAGMA user_version = 1")
+
+    database.initialize_database()
+
+    assert database.load_languages() == {"en-mt": "https://example.test"}
+    assert database.load_scrape_validators() == {}
+
+
+def test_scraped_table_rolls_back_if_enqueue_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DATABASE_FILE", tmp_path / "crazyones.db")
+    url = "https://example.test"
+    database.save_languages({"en-mt": url})
+    old = {"name": "Old", "target": "Mac", "date": "2026-01-01"}
+    database.save_scraped_updates("en-mt", url, "old", [old], notify=False)
+
+    def fail(*args):
+        raise sqlite3.OperationalError("queue write failed")
+
+    monkeypatch.setattr(database, "enqueue_job", fail)
+    new = {"name": "New", "target": "Mac", "date": "2026-02-01"}
+    with pytest.raises(sqlite3.OperationalError, match="queue write failed"):
+        database.save_scraped_updates("en-mt", url, "new", [new], etag='"new"')
+
+    assert database.load_updates("en-mt") == [{"id": 1, **old}]
+    assert database.load_tracking()["en-mt"]["hash"] == "old"
+    assert database.load_scrape_validators() == {}

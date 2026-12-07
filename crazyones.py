@@ -32,12 +32,9 @@ from scripts.generate_language_names import update_language_names
 
 # Import monitor module at module level for efficiency
 from scripts.monitor_apple_updates import (
-    create_update_trigger,
-    detect_changes,
     load_language_urls,
-    load_tracking_data,
-    process_language_url,
-    save_tracking_data,
+    report_scraping_failure,
+    scan_languages,
 )
 
 # Import the main functions from our scripts
@@ -47,11 +44,26 @@ from scripts.scrape_apple_updates import (
     save_language_urls_to_json,
 )
 
-# Version read dynamically from package metadata (set in pyproject.toml)
-try:
-    __version__ = version("apple-updates-bot")
-except PackageNotFoundError:
-    __version__ = "unknown"
+
+def _project_version() -> str:
+    """Read the source version when launched directly from a checkout."""
+    project_file = Path(__file__).with_name("pyproject.toml")
+    try:
+        project = project_file.read_text(encoding="utf-8")
+    except OSError:
+        project = ""
+    match = re.search(
+        r'(?ms)^\[project\][^\S\n]*\n[^\[]*?^version\s*=\s*"([^"]+)"', project
+    )
+    if match:
+        return match[1]
+    try:
+        return version("apple-updates-bot")
+    except PackageNotFoundError:
+        return "unknown"
+
+
+__version__ = _project_version()
 
 # PID file location
 PID_FILE = "/tmp/crazyones.pid"
@@ -814,11 +826,13 @@ def run_configuration_routine() -> bool:
 
 def get_version() -> str:
     """
-    Get version from config.json or use default.
+    Get the running version, with the saved configuration as a fallback.
 
     Returns:
         Version string
     """
+    if __version__ != "unknown":
+        return __version__
     try:
         config = load_config()
         return config.get("version", __version__)
@@ -974,6 +988,8 @@ def scrape_apple_updates(url: str) -> None:
         language_urls = extract_language_urls(html_content, url)
 
         if not language_urls:
+            if load_language_urls():
+                raise ValueError("Apple discovery page has no alternate language URLs")
             log_and_print(
                 "Warning: No language URLs found. "
                 "The page structure might have changed."
@@ -998,103 +1014,22 @@ def scrape_apple_updates(url: str) -> None:
 
 
 def run_monitoring_cycle(apple_updates_url: str) -> None:
-    """
-    Run a complete monitoring cycle: scrape and monitor updates.
-
-    Args:
-        apple_updates_url: The Apple Updates URL to scrape
-    """
-    log_and_print("-" * 60)
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    log_and_print(f"Monitoring cycle started at {timestamp}")
-    log_and_print("-" * 60)
-    log_and_print("")
-
-    # Step 1: Scrape language URLs from Apple Updates page
+    """Refresh the catalog and scan all known languages."""
+    log_and_print("Starting Apple security updates monitoring cycle")
     try:
-        log_and_print("Step 1: Scraping Apple Updates page for language URLs...")
         scrape_apple_updates(apple_updates_url)
-    except Exception as e:
-        log_and_print(f"✗ Scraping failed: {e}")
-        logging.exception("Full traceback:")
+    except Exception as error:
+        report_scraping_failure(
+            "scrape_apple_updates", error, url=apple_updates_url, stage="discovery"
+        )
+        log_and_print("Language discovery failed. Using the saved catalog.")
+
+    language_urls = load_language_urls()
+    if not language_urls:
+        log_and_print("No language URLs available. Discovery will retry next cycle.")
         return
 
-    # Step 2: Monitor and scrape security updates from each language URL
-    log_and_print("")
-    log_and_print("Step 2: Monitoring security updates from language URLs...")
-    log_and_print("")
-
-    try:
-        # Load language URLs
-        try:
-            language_urls = load_language_urls()
-            log_and_print(f"Loaded {len(language_urls)} language URLs")
-        except FileNotFoundError as e:
-            log_and_print(f"✗ Error: {e}")
-            log_and_print(
-                "Language URLs file not found. Skipping security updates monitoring."
-            )
-            return
-
-        # Load tracking data
-        tracking_data = load_tracking_data()
-
-        # Determine which languages need processing
-        if not tracking_data:
-            # First run - process all languages
-            log_and_print("First run detected - processing all language URLs")
-            log_and_print("")
-            languages_to_process = list(language_urls.keys())
-            force_update = True
-        else:
-            # Subsequent runs - check for changes
-            log_and_print("Checking for changes...")
-            log_and_print("")
-            languages_to_process = detect_changes(language_urls, tracking_data)
-            force_update = False
-
-            if not languages_to_process:
-                log_and_print("No URL changes detected. Checking content changes...")
-                log_and_print("")
-                # Still check content changes for existing URLs
-                languages_to_process = list(language_urls.keys())
-                force_update = False
-
-        # Process each language URL
-        successful_count = 0
-        updated_languages = []
-        for lang_code in languages_to_process:
-            url = language_urls[lang_code]
-            if process_language_url(lang_code, url, tracking_data, force_update):
-                successful_count += 1
-                updated_languages.append(lang_code)
-
-        # Save updated tracking data
-        save_tracking_data(tracking_data)
-
-        # Notify the bot service only after the refreshed update data and tracking
-        # state have been persisted successfully.
-        if updated_languages:
-            create_update_trigger(updated_languages)
-            log_and_print(
-                "✓ Created notification trigger for "
-                f"{len(updated_languages)} language(s)"
-            )
-
-        log_and_print("")
-        log_and_print("✓ Security updates monitoring completed")
-        log_and_print(f"  Processed: {len(languages_to_process)} language(s)")
-        log_and_print(f"  Successful: {successful_count} language(s)")
-
-    except Exception as e:
-        log_and_print(f"✗ Error monitoring security updates: {e}")
-        logging.exception("Full traceback:")
-
-    log_and_print("")
-    log_and_print("-" * 60)
-    log_and_print("Monitoring cycle completed")
-    log_and_print("-" * 60)
-    log_and_print("")
+    scan_languages(language_urls)
 
 
 def main() -> None:

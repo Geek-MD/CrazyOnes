@@ -26,7 +26,7 @@ try:
     )
     from .utils import (  # type: ignore[import-not-found,no-redef]  # noqa: I001
         create_scraping_error_trigger as create_error_trigger,
-        get_user_agent_headers,
+        fetch_apple_page,
     )
 except ImportError:
     # Fall back to absolute import (when run directly)
@@ -35,7 +35,7 @@ except ImportError:
     )
     from utils import (  # type: ignore[import-not-found,no-redef]  # noqa: I001
         create_scraping_error_trigger as create_error_trigger,
-        get_user_agent_headers,
+        fetch_apple_page,
     )
 
 
@@ -68,12 +68,8 @@ def fetch_apple_updates_page(url: str) -> str:
     Raises:
         requests.RequestException: If the request fails
     """
-    headers = get_user_agent_headers()
-
-    response = requests.get(url, headers=headers)
-    response.raise_for_status()
-
-    return response.text
+    with requests.Session() as session:
+        return fetch_apple_page(url, session).text
 
 
 def extract_language_urls(html_content: str, base_url: str) -> dict[str, str]:
@@ -199,6 +195,8 @@ def main() -> None:
     language_urls = extract_language_urls(html_content, apple_updates_url)
 
     if not language_urls:
+        if database.load_languages():
+            raise ValueError("Apple discovery page has no alternate language URLs")
         print("Warning: No language URLs found. The page structure might have changed.")
         # Add the current URL as a fallback
         language_urls["en-us"] = apple_updates_url

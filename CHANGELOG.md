@@ -5,6 +5,29 @@ All notable changes to CrazyOnes are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.3] - 2026-12-07
+
+### Fixed
+
+- Retry transient Apple HTTP failures in any locale, including one retry for
+  HTTP 400. If a locale still fails, retain its last valid updates, continue
+  checking other locales, and try again on the next scheduled scan.
+- Continue checking known locales when language discovery fails.
+- Commit scraped updates and their notification jobs together. Acknowledge
+  scraping alerts only after Telegram accepts the message and resume interrupted
+  notification jobs when the bot restarts.
+- Report the project version when running the CLI directly from a checkout.
+
+### Changed
+
+- Limit scraping to four concurrent downloads, reuse HTTP connections, and skip
+  downloading and parsing unchanged pages when Apple returns HTTP 304.
+- Reduce SQLite work by avoiding repeated schema initialization and loading only
+  active subscribers in affected locales. Reuse each locale's data during a
+  notification batch.
+- Log scan duration, download attempts, unchanged pages, failures, and peak
+  memory on Linux and macOS. Debug logs include download and parse times.
+
 ## [2.0.2] - 2026-11-18
 
 ### Fixed
