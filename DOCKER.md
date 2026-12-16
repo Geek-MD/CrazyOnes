@@ -1,66 +1,28 @@
-# CrazyOnes
+# CrazyOnes · Rust Docker deployment
 
-**CrazyOnes** is a Python-based service that automates monitoring and Telegram notifications for Apple security updates.
+The Compose project `crazyones-rust` runs a monitor and a Telegram bot with a common SQLite volume in `./data-rust`.
 
-It continuously monitors Apple's security updates page across all available languages, detects new updates, and notifies subscribed Telegram users.
-
-## Services
-
-Two containers work together:
-
-- **crazyones-monitor** – Runs on a configurable interval (default: every 6 hours) to scrape Apple Updates and detect changes.
-- **crazyones-bot** – Runs continuously to handle Telegram user commands and deliver notifications.
-
-## Quick Start
-
-### 1) Prepare environment variables
-
-```bash
+```sh
 cp .env.example .env
+# Set TELEGRAM_BOT_TOKEN and, optionally, ADMIN_USER_ID in .env.
+docker compose up -d --build
+docker compose logs -f
 ```
 
-Edit `.env` and set your values:
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Required by the bot | Telegram bot credentials |
+| `ADMIN_USER_ID` | Empty | Telegram user ID for admin access and private alerts |
+| `APPLE_UPDATES_URL` | Apple Support `en-us/100100` | Catalog discovery URL |
+| `CRAZYONES_INTERVAL` | `21600` | Seconds between monitoring cycles |
+| `CRAZYONES_SCAN_SPREAD_SECONDS` | `0` | Optional pacing of regional requests inside a cycle |
+| `RUST_LOG` | `info` | Log level |
 
-```env
-TELEGRAM_BOT_TOKEN=your_bot_token_here
-APPLE_UPDATES_URL=https://support.apple.com/en-us/100100
-CRAZYONES_INTERVAL=21600
+Use another token for a concurrent deployment. To reuse previous state, restore a consistent backup into `./data-rust/crazyones.db` before starting the containers. SQLite's database, WAL and shared-memory files must live on the same persistent volume.
+
+To test only the monitor:
+
+```sh
+docker compose build monitor
+docker compose run --rm monitor monitor --once
 ```
-
-> ⚠️ If `TELEGRAM_BOT_TOKEN` is left as the example value, the containers will stop on startup with an error.
-
-### 2) Pull and run
-
-```bash
-docker compose up -d
-```
-
-### 3) View logs
-
-```bash
-docker compose logs -f crazyones-monitor
-docker compose logs -f crazyones-bot
-```
-
-### 4) Stop
-
-```bash
-docker compose down
-```
-
-## Environment Variables
-
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `TELEGRAM_BOT_TOKEN` | ✅ | — | Telegram Bot API token |
-| `APPLE_UPDATES_URL` | ❌ | `https://support.apple.com/en-us/100100` | Apple Updates page URL |
-| `CRAZYONES_INTERVAL` | ❌ | `21600` | Monitoring interval in seconds (default: 6 hours) |
-| `ADMIN_USER_ID` | ❌ | — | Telegram user ID for admin commands |
-
-## Persistent Data
-
-Both containers mount `./data` to `/app/data` for persistent storage of subscriptions and update history.
-
-## Source
-
-GitHub: [https://github.com/Geek-MD/CrazyOnes](https://github.com/Geek-MD/CrazyOnes)

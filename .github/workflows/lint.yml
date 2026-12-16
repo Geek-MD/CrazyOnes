@@ -1,36 +1,18 @@
-name: Lint
-
+name: Rust checks
 on:
   push:
+    branches: [main, "codex/**"]
   pull_request:
-
 jobs:
-  lint:
+  checks:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: '3.10'
-
-      - name: Install dependencies
-        run: |
-          pip install ruff mypy
-          pip install -r requirements.txt
-
-      - name: Run ruff autofix
-        run: |
-          ruff check --fix .
-          ruff format .
-
-      - name: Commit ruff fixes
-        uses: stefanzweifel/git-auto-commit-action@v5
-        with:
-          commit_message: 'style: apply ruff autofix'
-
-      - name: Run mypy
-        run: mypy scripts/*.py
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: docker build -t crazyones-rust:test .
+      - run: docker run --rm crazyones-rust:test --version

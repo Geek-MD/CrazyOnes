@@ -5,6 +5,14 @@ All notable changes to CrazyOnes are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.1-rust.1] - 2026-12-16
+
+### Changed
+
+- Reimplemented the monitor, Telegram bot, regional status, and resource telemetry in Rust.
+- Use the existing SQLite schema or import an older JSON dataset on first startup.
+- Added a Cargo-based build, tests, and an isolated Compose deployment for comparisons.
+
 ## [2.2.0] - 2026-12-15
 
 ### Added
@@ -252,8 +260,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Changed
 - Translation lookup now falls back by base language (for example, `es-cl` uses `es-es` when locale-specific strings are incomplete), improving Spanish help and updates coverage.
 - Help command entries are now rendered in plain command format (without italicized command names), including `/version`.
-- `pyproject.toml` is now the single source of truth for the version number. `crazyones.py` resolves the version at runtime via `importlib.metadata` instead of a hardcoded string.
-- Docker publish workflow now reads the version from `pyproject.toml` (via `tomllib`) instead of `config.json`, making the release process independent of user configuration files.
+- Centralized the version in the project manifest and resolved it at runtime.
+- Docker publishing reads the project version from the manifest independently of local configuration.
 
 ### Fixed
 - Update name extraction for rows without links now ignores extra helper/CVE text in the same table cell.
@@ -275,7 +283,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 - `AttributeError: 'Namespace' object has no attribute 'bot'` in `main()` caused by a stale reference to a removed `--bot` argument that prevented the monitor container from starting.
-- Docker healthcheck replaced `pgrep` (unavailable in `python:slim`) with a PID-file check (`kill -0`) so the monitor container is correctly reported as healthy.
+- The monitor container uses a PID-file health check.
 
 ## [1.1.0] - 2026-07-01
 
@@ -293,7 +301,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 - Dual-service architecture with an independent monitoring service and bot service.
 - Automatic notification flow driven by trigger files between both services.
-- Dedicated `scripts/bot_service.py` runtime for continuous bot execution.
+- Dedicated runtime for continuous bot execution.
 
 ### Changed
 - Production setup now centers on separate systemd services for monitoring and bot delivery.
@@ -324,7 +332,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 - Unknown-command formatting in Telegram responses.
 - Updates header formatting in the bot output.
-- Ruff and mypy compliance issues introduced by the formatting work.
+- Fixed issues identified by formatting and static analysis.
 
 ## [0.16.0] - 2025-12-26
 
@@ -366,7 +374,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Improved README content and synchronized code quality expectations with the current codebase.
 
 ### Fixed
-- Ruff and mypy issues across the project.
+- Fixed style and type-checking issues across the project.
 
 ## [0.11.2] - 2025-12-23
 
@@ -428,7 +436,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 - Security and error handling issues in the configuration flow.
-- Ruff and mypy compliance across the scripts.
+- Improved style and type-checking compliance across the scripts.
 
 ## [0.9.1] - 2025-12-20
 
@@ -446,7 +454,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 - Telegram bot module with subscriptions and language selection.
-- Multilingual notifications integrated into `crazyones.py`.
+- Integrated multilingual notifications into the monitor.
 - Per-user update tracking to avoid duplicate deliveries.
 
 ### Changed
@@ -478,9 +486,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ## [0.6.0] - 2025-12-19
 
 ### Added
-- Main coordinator entry point `crazyones.py`.
+- Added the main coordinator entry point.
 - `config.json` to persist the default Apple Updates URL and Telegram token.
-- `generate_language_names.py` to build display names dynamically.
+- Added dynamic display names for available languages.
 - Logging with rotation and command-line arguments for the coordinator.
 - Tests for configuration, logging, and language name generation.
 
@@ -491,7 +499,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ## [0.5.0] - 2025-12-19
 
 ### Added
-- `monitor_apple_updates.py` for scraping Apple security updates.
+- Added the Apple security updates monitor.
 - Shared utilities module and structured data outputs in `data/updates/`.
 - Content-hash tracking and per-language update exports.
 - Dedicated monitoring test suite.
@@ -512,7 +520,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ## [0.1.0] - 2025-12-19
 
 ### Added
-- Initial Python scraper for Apple's language-specific update URLs.
+- Initial scraper for Apple's language-specific update URLs.
 - JSON export of discovered locale URLs.
 - Basic test coverage, dependency management, and README documentation.
-- Ruff and mypy project configuration.
+- Added lint and type-checking configuration.
