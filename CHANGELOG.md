@@ -5,6 +5,25 @@ All notable changes to CrazyOnes are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-15
+
+### Added
+
+- Added regional monitoring status in `/stat locales`, including the latest
+  attempt, latest success, and consecutive failures. Use `/rebuild failed` to
+  retry failed locales or `/rebuild <locale>` to refresh a single locale.
+- Added optional `CRAZYONES_SCAN_SPREAD_SECONDS` to stagger the start of regional
+  downloads within each monitoring cycle.
+
+### Changed
+
+- Detect newly observed publications by normalized release name and date within
+  each locale. Catalog edits and row reordering no longer trigger new-release
+  alerts, and new publications can be detected anywhere in the table.
+- Manual refreshes queue alerts for newly discovered releases. Notification
+  batches capture the catalog and their queued jobs in the same transaction.
+- Upgrade existing SQLite databases automatically to store regional scan status.
+
 ## [2.1.0] - 2026-12-07
 
 ### Added

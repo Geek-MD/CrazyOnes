@@ -14,7 +14,7 @@ import signal
 import sys
 import time
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -108,6 +108,13 @@ class DeliveryReport:
     @property
     def completed(self) -> bool:
         return self.failed == 0
+
+
+@dataclass
+class QueuedReleases:
+    identities: set[str] = field(default_factory=set)
+    oldest_observation: str | None = None
+    includes_legacy_job: bool = False
 
 
 async def check_for_scraping_errors(application: AnyApplication) -> None:
@@ -216,23 +223,8 @@ async def check_for_new_updates(application: AnyApplication) -> None:
         TRIGGER_FILE == "data/new_updates_trigger.json"
         and PROCESSING_TRIGGER_FILE == "data/new_updates_trigger.processing.json"
     ):
-        job_ids, payloads = await asyncio.to_thread(database.claim_jobs, "updates")
-        if not job_ids:
-            return
-        updated_languages = sorted(
-            {
-                str(language)
-                for payload in payloads
-                for language in payload.get("updated_languages", [])
-            }
-        )
-        completed = False
-        try:
-            completed = not updated_languages or await send_new_updates_to_subscribers(
-                application, updated_languages
-            )
-        finally:
-            await asyncio.to_thread(database.finish_jobs, job_ids, completed)
+        async with _delivery_lock:
+            await deliver_update_batch(application)
         return
 
     trigger_path = Path(TRIGGER_FILE)
@@ -275,6 +267,42 @@ async def check_for_new_updates(application: AnyApplication) -> None:
         logger.warning("Trigger retained for retry")
 
 
+async def deliver_update_batch(application: AnyApplication) -> None:
+    job_ids, payloads, snapshot = await asyncio.to_thread(database.claim_update_batch)
+    if not job_ids:
+        return
+    completed = False
+    try:
+        releases_by_language: dict[str, QueuedReleases] = {}
+        for payload in payloads:
+            identities = payload.get("release_identities")
+            observed_at = str(payload.get("observed_at", ""))
+            for language in payload.get("updated_languages", []):
+                batch = releases_by_language.setdefault(str(language), QueuedReleases())
+                if isinstance(identities, list):
+                    batch.identities.update(identities)
+                    if (
+                        batch.oldest_observation is None
+                        or observed_at < batch.oldest_observation
+                    ):
+                        batch.oldest_observation = observed_at
+                else:
+                    batch.includes_legacy_job = True
+        if not snapshot:
+            completed = True
+            return
+        with resource_monitor.BOT.phase("sending"):
+            report = await _send_new_updates_to_subscribers(
+                application,
+                sorted(snapshot),
+                releases_by_language=releases_by_language,
+                catalog_snapshot=snapshot,
+            )
+        completed = report.completed
+    finally:
+        await asyncio.to_thread(database.finish_jobs, job_ids, completed)
+
+
 async def send_new_updates_to_subscribers(
     application: AnyApplication,
     updated_languages: list[str],
@@ -312,6 +340,8 @@ async def _send_new_updates_to_subscribers(
     *,
     use_confirmed_delivery_marker: bool = False,
     recover_orphaned_markers: bool = False,
+    releases_by_language: dict[str, QueuedReleases] | None = None,
+    catalog_snapshot: dict[str, list[dict[str, Any]]] | None = None,
 ) -> DeliveryReport:
     """
     Send new updates to subscribers for the specified languages.
@@ -325,8 +355,9 @@ async def _send_new_updates_to_subscribers(
     subscriptions = await asyncio.to_thread(
         load_subscriptions, sorted(active_languages)
     )
-    updates_by_language: dict[str, list[dict[str, Any]]] = {}
+    updates_by_language: dict[str, list[dict[str, Any]]] = catalog_snapshot or {}
     block_by_language: dict[str, str] = {}
+    known_blocks: dict[tuple[str, str], set[str] | None] = {}
     report = DeliveryReport()
 
     if not subscriptions:
@@ -366,6 +397,7 @@ async def _send_new_updates_to_subscribers(
                 latest_signature,
                 marker_found,
             ) = get_new_updates_since_signature(updates, last_update_signature)
+
             if recover_orphaned_markers and (
                 not last_update_signature or not marker_found
             ):
@@ -388,6 +420,17 @@ async def _send_new_updates_to_subscribers(
                 latest_signature,
                 marker_found,
             ) = get_new_updates_since_signature(updates, last_update_signature)
+
+        queued = (releases_by_language or {}).get(language_code)
+        if queued is not None and queued.identities:
+            new_updates = await select_queued_releases(
+                language_code,
+                subscription_data,
+                updates,
+                new_updates,
+                queued,
+                known_blocks,
+            )
 
         if latest_signature is None:
             report.skipped += 1
@@ -456,6 +499,66 @@ async def _send_new_updates_to_subscribers(
         time.monotonic() - started,
     )
     return report
+
+
+async def select_queued_releases(
+    language: str,
+    subscription: dict[str, Any],
+    updates: list[dict[str, Any]],
+    legacy_candidates: list[dict[str, Any]],
+    queued: QueuedReleases,
+    cache: dict[tuple[str, str], set[str] | None],
+) -> list[dict[str, Any]]:
+    """Compare new publications against a subscriber's previous full snapshot."""
+
+    async def identities(block_hash: str) -> set[str] | None:
+        key = (language, block_hash)
+        if key not in cache:
+            signatures = await asyncio.to_thread(database.load_block_signatures, *key)
+            cache[key] = (
+                {database.release_identity_from_signature(item) for item in signatures}
+                if signatures is not None
+                else None
+            )
+        return cache[key]
+
+    baseline_hash = subscription.get("last_update_block_hash")
+    baseline = (
+        await identities(baseline_hash) if isinstance(baseline_hash, str) else None
+    )
+    unseen = set(queued.identities)
+    if queued.includes_legacy_job:
+        unseen.update(
+            database.release_identity(item.get("name"), item.get("date"))
+            for item in legacy_candidates
+        )
+    if baseline is not None:
+        unseen.difference_update(baseline)
+    candidates = updates if baseline is not None else legacy_candidates
+    last_delivery = subscription.get("last_notified_at")
+    may_be_retry = (
+        queued.includes_legacy_job
+        or not queued.oldest_observation
+        or not isinstance(last_delivery, str)
+        or last_delivery >= queued.oldest_observation
+    )
+    history = subscription.get("notified_update_blocks")
+    if may_be_retry and isinstance(history, list):
+        for item in reversed(history):
+            if not unseen:
+                break
+            if isinstance(item, dict) and item.get("language_code") == language:
+                block_hash = item.get("hash")
+                if isinstance(block_hash, str):
+                    unseen.difference_update(await identities(block_hash) or ())
+
+    selected = []
+    for item in candidates:
+        identity = database.release_identity(item.get("name"), item.get("date"))
+        if identity in unseen:
+            selected.append(item)
+            unseen.remove(identity)
+    return sorted(selected, key=lambda item: str(item.get("date") or ""), reverse=True)
 
 
 def get_confirmed_delivery_signature(

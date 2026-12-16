@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import unicodedata
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 DATABASE_FILE = Path(os.environ.get("CRAZYONES_DATABASE", "data/crazyones.db"))
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _RUNTIME_JSON = (
     "language_urls.json",
@@ -131,7 +132,15 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             key TEXT PRIMARY KEY,
             payload_json TEXT NOT NULL
         );
-        PRAGMA user_version = 3;
+        CREATE TABLE IF NOT EXISTS scrape_status (
+            language_code TEXT PRIMARY KEY REFERENCES languages(code) ON DELETE CASCADE,
+            source_url TEXT NOT NULL,
+            last_attempt_at TEXT NOT NULL,
+            last_success_at TEXT,
+            outcome TEXT NOT NULL,
+            consecutive_failures INTEGER NOT NULL
+        );
+        PRAGMA user_version = 4;
         """
     )
 
@@ -153,6 +162,17 @@ def _update_hash(signature: str) -> str:
     import hashlib
 
     return hashlib.sha256(signature.encode("utf-8")).hexdigest()
+
+
+def release_identity(name: Any, date: Any) -> str:
+    """Identify a localized release independently of its position, link and target."""
+    normalized = " ".join(unicodedata.normalize("NFKC", str(name)).split()).casefold()
+    return json.dumps((normalized, str(date or "").strip()), ensure_ascii=False)
+
+
+def release_identity_from_signature(signature: str) -> str:
+    parts = signature.split("|", 3)
+    return release_identity(parts[0], parts[2]) if len(parts) == 4 else ""
 
 
 def _import_legacy(connection: sqlite3.Connection, data_dir: Path) -> None:
@@ -390,13 +410,35 @@ def save_scraped_updates(
         changed = previous_hash != table_hash
         if changed or force:
             now = utc_now()
+            additions: list[str] = []
+            if changed and notify:
+                known = {
+                    release_identity(item["name"], item["release_date"])
+                    for item in db.execute(
+                        "SELECT DISTINCT name, release_date FROM localized_updates WHERE language_code=?",
+                        (language_code,),
+                    )
+                }
+                incoming = {
+                    release_identity(item.get("name"), item.get("date"))
+                    for item in updates
+                }
+                additions = sorted(incoming - known)
             save_updates(language_code, updates, db)
             db.execute(
                 "UPDATE languages SET current_table_hash=?, last_checked_at=?, updated_at=? WHERE code=?",
                 (table_hash, now, now, language_code),
             )
-            if changed and notify:
-                enqueue_job("updates", {"updated_languages": [language_code]}, db)
+            if additions:
+                enqueue_job(
+                    "updates",
+                    {
+                        "updated_languages": [language_code],
+                        "release_identities": additions,
+                        "observed_at": now,
+                    },
+                    db,
+                )
         if etag or last_modified:
             db.execute(
                 "INSERT INTO scrape_validators(language_code, source_url, etag, last_modified) "
@@ -411,7 +453,53 @@ def save_scraped_updates(
             db.execute(
                 "DELETE FROM scrape_validators WHERE language_code=?", (language_code,)
             )
+        save_scrape_result(language_code, source_url, "ok", db=db)
         return changed
+
+
+def save_scrape_result(
+    code: str, url: str, outcome: str, *, db: sqlite3.Connection | None = None
+) -> None:
+    if db is None:
+        with connection() as opened:
+            save_scrape_result(code, url, outcome, db=opened)
+        return
+    now = utc_now()
+    success = outcome in ("ok", "not_modified")
+    db.execute(
+        "INSERT INTO scrape_status(language_code, source_url, last_attempt_at, "
+        "last_success_at, outcome, consecutive_failures) "
+        "SELECT code, source_url, ?, ?, ?, ? FROM languages WHERE code=? AND source_url=? "
+        "ON CONFLICT(language_code) DO UPDATE SET source_url=excluded.source_url, "
+        "last_attempt_at=excluded.last_attempt_at, outcome=excluded.outcome, "
+        "last_success_at=COALESCE(excluded.last_success_at, scrape_status.last_success_at), "
+        "consecutive_failures=CASE WHEN excluded.consecutive_failures=0 THEN 0 "
+        "WHEN excluded.source_url<>scrape_status.source_url THEN 1 "
+        "ELSE scrape_status.consecutive_failures+1 END",
+        (now, now if success else None, outcome, 0 if success else 1, code, url),
+    )
+
+
+def load_scrape_status() -> list[dict[str, Any]]:
+    with connection() as db:
+        rows = db.execute(
+            "SELECT l.code, l.source_url, s.last_attempt_at, "
+            "COALESCE(s.last_success_at, l.last_checked_at) AS last_success_at, "
+            "s.outcome, COALESCE(s.consecutive_failures, 0) AS consecutive_failures "
+            "FROM languages l LEFT JOIN scrape_status s ON s.language_code=l.code "
+            "AND s.source_url=l.source_url ORDER BY consecutive_failures DESC, l.code"
+        )
+        return [dict(row) for row in rows]
+
+
+def load_block_signatures(language: str, block_hash: str) -> list[str] | None:
+    with connection() as db:
+        rows = db.execute(
+            "SELECT i.update_signature FROM update_blocks b LEFT JOIN update_block_items i "
+            "ON i.block_id=b.id WHERE b.language_code=? AND b.block_hash=? ORDER BY i.position",
+            (language, block_hash),
+        ).fetchall()
+        return [row[0] for row in rows if row[0] is not None] if rows else None
 
 
 def load_scrape_validators() -> dict[str, tuple[str, dict[str, str]]]:
@@ -435,14 +523,18 @@ def load_scrape_validators() -> dict[str, tuple[str, dict[str, str]]]:
         }
 
 
-def load_updates(language_code: str) -> list[dict[str, Any]]:
-    with connection() as db:
-        rows = db.execute(
-            "SELECT source_position, name, target, release_date, info_url FROM "
-            "localized_updates WHERE language_code=? AND is_current=1 "
-            "ORDER BY source_position",
-            (language_code,),
-        ).fetchall()
+def load_updates(
+    language_code: str, db: sqlite3.Connection | None = None
+) -> list[dict[str, Any]]:
+    if db is None:
+        with connection() as opened:
+            return load_updates(language_code, opened)
+    rows = db.execute(
+        "SELECT source_position, name, target, release_date, info_url FROM "
+        "localized_updates WHERE language_code=? AND is_current=1 "
+        "ORDER BY source_position",
+        (language_code,),
+    )
     result = []
     for row in rows:
         item: dict[str, Any] = {
@@ -628,20 +720,46 @@ def enqueue_job(
             enqueue_job(job_type, payload, opened)
 
 
-def claim_jobs(job_type: str) -> tuple[list[int], list[dict[str, Any]]]:
-    with connection() as db, db:
+def claim_jobs(
+    job_type: str, db: sqlite3.Connection | None = None
+) -> tuple[list[int], list[dict[str, Any]]]:
+    if db is None:
+        with connection() as opened:
+            opened.execute("BEGIN IMMEDIATE")
+            return claim_jobs(job_type, opened)
+    rows = db.execute(
+        "SELECT id, payload_json FROM jobs WHERE job_type=? AND status='pending' ORDER BY id",
+        (job_type,),
+    ).fetchall()
+    ids = [row["id"] for row in rows]
+    if ids:
+        db.executemany(
+            "UPDATE jobs SET status='processing' WHERE id=?", [(item,) for item in ids]
+        )
+    return ids, [json.loads(row["payload_json"]) for row in rows]
+
+
+def claim_update_batch() -> tuple[
+    list[int], list[dict[str, Any]], dict[str, list[dict[str, Any]]]
+]:
+    """Freeze the catalog alongside its jobs before releasing the write lock."""
+    with connection() as db:
         db.execute("BEGIN IMMEDIATE")
-        rows = db.execute(
-            "SELECT id, payload_json FROM jobs WHERE job_type=? AND status='pending' ORDER BY id",
-            (job_type,),
-        ).fetchall()
-        ids = [row["id"] for row in rows]
-        if ids:
-            db.executemany(
-                "UPDATE jobs SET status='processing' WHERE id=?",
-                [(item,) for item in ids],
-            )
-        return ids, [json.loads(row["payload_json"]) for row in rows]
+        ids, payloads = claim_jobs("updates", db)
+        codes = {
+            str(code)
+            for payload in payloads
+            for code in payload.get("updated_languages", [])
+        }
+        snapshot = {
+            code: load_updates(code, db)
+            for code in codes
+            if db.execute(
+                "SELECT 1 FROM subscriptions WHERE active=1 AND language_code=? LIMIT 1",
+                (code,),
+            ).fetchone()
+        }
+        return ids, payloads, snapshot
 
 
 def requeue_interrupted_jobs(job_type: str) -> None:

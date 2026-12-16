@@ -82,6 +82,10 @@ def test_scan_isolates_region_failure_and_retries_next_cycle(tmp_path, monkeypat
     assert attempts[urls["en-mt"]] == 2
     assert database.load_updates("en-mt")[0]["name"] == "Update 1"
     assert database.load_tracking()["en-mt"]["hash"] == "old"
+    status = {row["code"]: row for row in database.load_scrape_status()}
+    assert status["en-mt"]["outcome"] == "HTTP 400"
+    assert status["en-mt"]["consecutive_failures"] == 1
+    assert status["en-mt"]["last_success_at"] < status["en-mt"]["last_attempt_at"]
     assert (
         database.load_pending_scraping_errors()[0]["context"]["language_code"]
         == "en-mt"
@@ -93,7 +97,15 @@ def test_scan_isolates_region_failure_and_retries_next_cycle(tmp_path, monkeypat
     failing.clear()
     assert monitor_apple_updates.scan_languages(urls) == 0
     assert database.load_updates("en-mt")[0]["name"] == "Update 2"
-    assert database.claim_jobs("updates")[1] == [{"updated_languages": ["en-mt"]}]
+    status = {row["code"]: row for row in database.load_scrape_status()}
+    assert status["en-mt"]["consecutive_failures"] == 0
+    assert status["fr-fr"]["outcome"] == "not_modified"
+    (job,) = database.claim_jobs("updates")[1]
+    assert job["updated_languages"] == ["en-mt"]
+    assert job["release_identities"] == [
+        database.release_identity("Update 2", "2026-12-01")
+    ]
+    assert job["observed_at"]
 
 
 def test_alert_is_only_acknowledged_after_telegram_confirms(tmp_path, monkeypatch):
@@ -113,3 +125,37 @@ def test_alert_is_only_acknowledged_after_telegram_confirms(tmp_path, monkeypatc
 
     asyncio.run(bot_service.check_for_scraping_errors(application))
     assert database.load_pending_scraping_errors() == []
+
+
+def test_regional_scan_paces_starts_but_manual_refresh_does_not(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(database, "DATABASE_FILE", tmp_path / "runtime.db")
+    urls = {
+        code: f"https://example.test/{code}" for code in ("en-mt", "es-cl", "fr-fr")
+    }
+    database.save_languages(urls)
+    monkeypatch.setenv("CRAZYONES_SCAN_SPREAD_SECONDS", "6")
+    monkeypatch.setattr(monitor_apple_updates, "MAX_DOWNLOADS", 1)
+    clock = 100.0
+    starts = []
+
+    def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def download(*args):
+        starts.append(clock)
+        return None
+
+    monkeypatch.setattr(
+        monitor_apple_updates,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock, sleep=sleep),
+    )
+    monkeypatch.setattr(monitor_apple_updates, "_download_updates", download)
+    assert monitor_apple_updates.scan_languages(urls) == 0
+    assert starts == [100, 103, 106]
+    starts.clear()
+    assert monitor_apple_updates.scan_languages(urls, force=True) == 0
+    assert starts == [106, 106, 106]
