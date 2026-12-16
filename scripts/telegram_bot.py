@@ -1937,7 +1937,7 @@ async def version_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     )
 
 
-def _run_rebuild() -> None:
+def _run_rebuild(locales: set[str] | None = None) -> None:
     """
     Refresh the language catalog and force a full scrape.
     """
@@ -1954,12 +1954,16 @@ def _run_rebuild() -> None:
         )
         from scrape_apple_updates import main as scrape_main  # type: ignore[import-not-found,no-redef]
 
-    # Step 1: Refresh language URLs from the Apple Updates page
-    scrape_main()
+    if locales is None:
+        scrape_main()
 
     # Step 2: Force a fresh download and parse for every locale.
     language_urls = monitor_load_language_urls()
-    failed = scan_languages(language_urls, force=True, notify=False)
+    if locales is not None:
+        language_urls = {
+            code: url for code, url in language_urls.items() if code in locales
+        }
+    failed = scan_languages(language_urls, force=True)
     if failed:
         raise RuntimeError(f"Failed to rebuild {failed} language page(s)")
 
@@ -1987,6 +1991,28 @@ async def rebuild_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     chat_id = str(update.effective_chat.id)
     lang_code = get_user_language(chat_id)
+    args = context.args or []
+    if len(args) > 1:
+        await update.message.reply_text(get_translation(lang_code, "rebuild_usage"))
+        return
+    locales: set[str] | None = None
+    if args:
+        target = args[0].lower()
+        rows = await asyncio.to_thread(database.load_scrape_status)
+        if target == "failed":
+            locales = {row["code"] for row in rows if row["consecutive_failures"] > 0}
+            if not locales:
+                await update.message.reply_text(
+                    get_translation(lang_code, "scrape_no_failures")
+                )
+                return
+        elif any(row["code"] == target for row in rows):
+            locales = {target}
+        else:
+            await update.message.reply_text(
+                get_translation(lang_code, "scrape_unknown_locale")
+            )
+            return
 
     await update.message.reply_text(
         get_translation(lang_code, "rebuild_started"), parse_mode="Markdown"
@@ -1994,7 +2020,7 @@ async def rebuild_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     try:
         with resource_monitor.BOT.phase("scraping"):
-            await asyncio.to_thread(_run_rebuild)
+            await asyncio.to_thread(_run_rebuild, locales)
         await update.message.reply_text(
             get_translation(lang_code, "rebuild_success"), parse_mode="Markdown"
         )
@@ -2096,8 +2122,57 @@ async def stat_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if chat.type != Chat.PRIVATE:
         await message.reply_text(get_translation(lang, "stat_private"))
         return
+    args = context.args or []
+    if args:
+        if args[0].lower() != "locales" or len(args) > 2:
+            await message.reply_text(get_translation(lang, "stat_usage"))
+            return
+        rows = await asyncio.to_thread(database.load_scrape_status)
+        code = args[1].lower() if len(args) == 2 else None
+        await message.reply_text(format_scrape_status(lang, rows, code))
+        return
     state = await asyncio.to_thread(database.load_resource_state)
     await message.reply_text(format_resource_status(lang, state, time.time()))
+
+
+def format_scrape_status(
+    lang: str, rows: list[dict[str, Any]], code: str | None
+) -> str:
+    lines = [get_translation(lang, "scrape_status_title")]
+    if code is not None:
+        selected = [row for row in rows if row["code"] == code]
+        if not selected:
+            return get_translation(lang, "scrape_unknown_locale")
+    else:
+        failures = [row for row in rows if row["consecutive_failures"] > 0]
+        lines.append(
+            get_translation(
+                lang, "scrape_status_summary", total=len(rows), failures=len(failures)
+            )
+        )
+        selected = failures[:10]
+    for row in selected:
+        outcome = row["outcome"] or "unknown"
+        if not outcome.startswith("HTTP "):
+            outcome = get_translation(lang, f"scrape_outcome_{outcome}")
+        lines.append(
+            get_translation(
+                lang,
+                "scrape_status_locale",
+                code=row["code"],
+                outcome=outcome,
+                failures=row["consecutive_failures"],
+                attempted=row["last_attempt_at"] or "—",
+                success=row["last_success_at"] or "—",
+            )
+        )
+    if code is None and len(failures) > len(selected):
+        lines.append(
+            get_translation(
+                lang, "scrape_status_more", count=len(failures) - len(selected)
+            )
+        )
+    return "\n".join(lines)
 
 
 async def subscribers_command(

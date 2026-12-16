@@ -231,6 +231,8 @@ When a user selects their Apple Updates language preference, the bot automatical
 **Administrator Commands** (visible only to the configured admin):
 - `/rebuild` - Force a full refresh of Apple security updates for all available locales
 - `/stat` - Show monitor and bot CPU and memory in a private chat with the administrator
+- `/stat locales [locale]` - Show failing regions or the latest results for a region
+- `/rebuild failed` or `/rebuild <locale>` - Retry failing regions or refresh one region
 - `/subscribers` - Show total active subscriber count broken down by individual users, channels, and groups
 - `/hash` - Show the 10 latest updates with each update's SHA-256 hash
 - `/hash subscribers` - List active subscribers and the hash of the latest update delivered to each one
@@ -287,6 +289,27 @@ The one-time execution will:
 7. Exit after completing the cycle
 
 **Note**: For production use, especially on Raspberry Pi or servers, it's recommended to use daemon mode or the systemd service instead of running individual scripts.
+
+### Regional change detection (v2.2.0)
+
+CrazyOnes identifies an Apple publication within each locale by normalized
+release name and date. Reordering rows or editing a release link or device list
+refreshes the catalog without sending a new-release notification. A newly
+observed publication can be announced even when Apple inserts it lower in the
+table. A change to the name or date may be treated as a new publication.
+
+Use `/stat locales` in the administrator's private chat to see failing regions
+and `/stat locales en-mt` to inspect a single locale. Results include the last
+attempt, last successful check, failure type, and consecutive failures.
+`/rebuild failed` retries only regions that failed their last check.
+Manual refreshes queue notifications for newly discovered releases.
+Existing SQLite databases gain the regional status table automatically at startup.
+
+Set `CRAZYONES_SCAN_SPREAD_SECONDS` to an integer from `0` to `600` to spread the
+start of regional downloads within a scheduled scan. The default is `0`. For
+example, `120` spaces out the regional requests across roughly two minutes while
+still checking each region once per cycle. Slow requests can extend the cycle.
+The pause between starts is capped at five seconds so small catalogs finish sooner.
 
 ### Resource usage and alerts
 

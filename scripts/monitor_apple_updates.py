@@ -10,6 +10,7 @@ fresh HTML. New tables and their notification jobs are committed together.
 import hashlib
 import json
 import logging
+import os
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
@@ -46,6 +47,7 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 MAX_DOWNLOADS = 4
+MAX_SCAN_SPREAD_SECONDS = 600
 
 
 def get_project_root() -> Path:
@@ -367,6 +369,10 @@ class ScrapedPage:
     last_modified: str | None
 
 
+class ExtractionError(ValueError):
+    """Apple responded, but the expected security-update table could not be read."""
+
+
 def _download_updates(
     url: str,
     session: requests.Session,
@@ -383,7 +389,10 @@ def _download_updates(
             "Apple page unchanged: %s download=%.2fs", url, downloaded_at - started
         )
         return None
-    updates = extract_security_updates_table(response.text, response.url)
+    try:
+        updates = extract_security_updates_table(response.text, response.url)
+    except Exception as error:
+        raise ExtractionError(str(error)) from error
     logger.debug(
         "Scraped %s: download=%.2fs parse=%.2fs rows=%d",
         url,
@@ -392,7 +401,7 @@ def _download_updates(
         len(updates),
     )
     if not updates:
-        raise ValueError("No security updates found in the page")
+        raise ExtractionError("No security updates found in the page")
     return ScrapedPage(
         updates,
         response.headers.get("ETag") if not response.history else None,
@@ -421,6 +430,33 @@ def scan_languages(
     saved_validators = {} if force else database.load_scrape_validators()
     languages = iter(language_urls.items())
     workers = min(MAX_DOWNLOADS, len(language_urls))
+    try:
+        spread = int(os.environ.get("CRAZYONES_SCAN_SPREAD_SECONDS", "0"))
+        if not 0 <= spread <= MAX_SCAN_SPREAD_SECONDS:
+            raise ValueError
+    except ValueError:
+        logger.warning("CRAZYONES_SCAN_SPREAD_SECONDS must be an integer from 0 to 600")
+        spread = 0
+    spacing = (
+        min(5.0, spread / (len(language_urls) - 1))
+        if not force and len(language_urls) > 1
+        else 0
+    )
+    start_lock = Lock()
+    next_start = 0.0
+
+    def download(
+        url: str, session: requests.Session, validators: dict[str, str]
+    ) -> ScrapedPage | None:
+        nonlocal next_start
+        if spacing:
+            with start_lock:
+                delay = next_start - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                next_start = time.monotonic() + spacing
+        return _download_updates(url, session, validators, metrics)
+
     with ExitStack() as stack:
         sessions = [stack.enter_context(requests.Session()) for _ in range(workers)]
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
@@ -428,11 +464,10 @@ def scan_languages(
         def queue(code: str, url: str, session: requests.Session) -> None:
             saved_url, validators = saved_validators.get(code, ("", {}))
             future = pool.submit(
-                _download_updates,
+                download,
                 url,
                 session,
                 validators if url == saved_url else {},
-                metrics,
             )
             pending[future] = (code, url, session)
 
@@ -450,6 +485,7 @@ def scan_languages(
             try:
                 page = future.result()
                 if page is None:
+                    database.save_scrape_result(code, url, "not_modified")
                     cached += 1
                     continue
                 if database.save_scraped_updates(
@@ -465,6 +501,22 @@ def scan_languages(
                     updated += 1
             except Exception as error:
                 failed += 1
+                if isinstance(error, ExtractionError):
+                    outcome = "extraction"
+                elif (
+                    isinstance(error, requests.HTTPError) and error.response is not None
+                ):
+                    outcome = f"HTTP {error.response.status_code}"
+                elif isinstance(error, requests.RequestException):
+                    outcome = "network"
+                else:
+                    outcome = "storage"
+                try:
+                    database.save_scrape_result(code, url, outcome)
+                except Exception:
+                    logger.exception(
+                        "Could not save regional scraping status for %s", code
+                    )
                 report_scraping_failure(
                     "monitor_apple_updates", error, language_code=code, url=url
                 )

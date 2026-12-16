@@ -147,17 +147,18 @@ def test_stat_only_shows_metrics_in_admin_private_chat(monkeypatch):
     monkeypatch.setattr(database, "load_resource_state", read)
     monkeypatch.setattr(telegram_bot, "is_admin", lambda user_id: False)
 
-    asyncio.run(telegram_bot.stat_command(update, Mock()))
+    context = SimpleNamespace(args=[])
+    asyncio.run(telegram_bot.stat_command(update, context))
     unknown.assert_awaited_once()
     read.assert_not_called()
 
     monkeypatch.setattr(telegram_bot, "is_admin", lambda user_id: True)
     update.effective_chat.type = Chat.GROUP
-    asyncio.run(telegram_bot.stat_command(update, Mock()))
+    asyncio.run(telegram_bot.stat_command(update, context))
     assert "chat privado" in message.reply_text.await_args.args[0]
     read.assert_not_called()
 
     update.effective_chat.type = Chat.PRIVATE
-    asyncio.run(telegram_bot.stat_command(update, Mock()))
+    asyncio.run(telegram_bot.stat_command(update, context))
     assert "Uso de recursos" in message.reply_text.await_args.args[0]
     read.assert_called_once()
